@@ -201,6 +201,11 @@ def _is_arcee_trinity_thinking(model: Optional[str]) -> bool:
     bare = (model or "").strip().lower().rsplit("/", 1)[-1]
     return bare == "trinity-large-thinking"
 
+def _is_deepseek_model(model: Optional[str]) -> bool:
+    """True for any DeepSeek model (direct or proxied via OpenRouter)."""
+    bare = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return bare.startswith("deepseek")
+
 
 def _is_deepseek_model(model: Optional[str]) -> bool:
     """True for DeepSeek V4 models (v4-pro, v4-flash)."""
