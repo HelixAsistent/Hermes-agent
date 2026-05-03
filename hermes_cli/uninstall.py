@@ -188,16 +188,37 @@ def uninstall_gateway_service():
         except Exception as e:
             log_warn(f"Could not check systemd gateway services: {e}")
 
-    # 3. macOS: uninstall launchd plist
+    # 3. macOS: uninstall both user LaunchAgent and system LaunchDaemon plists
     elif system == "Darwin":
         try:
-            from hermes_cli.gateway import get_launchd_plist_path
-            plist_path = get_launchd_plist_path()
-            if plist_path.exists():
-                subprocess.run(["launchctl", "unload", str(plist_path)],
-                               capture_output=True, check=False)
+            from hermes_cli.gateway import (
+                get_launchd_plist_path,
+                get_launchd_label,
+                _launchd_domain,
+            )
+
+            for is_system in (False, True):
+                plist_path = get_launchd_plist_path(system=is_system)
+                if not plist_path.exists():
+                    continue
+                label = get_launchd_label(system=is_system)
+                domain = _launchd_domain(system=is_system)
+                scope = "system LaunchDaemon" if is_system else "user LaunchAgent"
+                if is_system and os.geteuid() != 0:  # windows-footgun: ok — Darwin-only LaunchDaemon uninstall path
+                    log_warn(
+                        f"macOS {scope} exists at {plist_path} but needs sudo to remove"
+                    )
+                    log_warn(f"Run: sudo launchctl bootout {domain}/{label}")
+                    log_warn(f"Then remove: sudo rm {plist_path}")
+                    continue
+                subprocess.run(
+                    ["launchctl", "bootout", f"{domain}/{label}"],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
                 plist_path.unlink()
-                log_success(f"Removed macOS gateway service ({plist_path})")
+                log_success(f"Removed macOS gateway {scope} ({plist_path})")
                 stopped_something = True
         except Exception as e:
             log_warn(f"Could not remove launchd gateway service: {e}")
