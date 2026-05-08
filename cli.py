@@ -3536,19 +3536,19 @@ class HermesCLI:
         """Return a user-facing status message for slower slash commands."""
         cmd_lower = command.lower().strip()
         if cmd_lower.startswith("/skills search"):
-            return "Searching skills..."
+            return "正在搜索技能..."
         if cmd_lower.startswith("/skills browse"):
-            return "Loading skills..."
+            return "正在加载技能..."
         if cmd_lower.startswith("/skills inspect"):
-            return "Inspecting skill..."
+            return "正在查看技能..."
         if cmd_lower.startswith("/skills install"):
-            return "Installing skill..."
+            return "正在安装技能..."
         if cmd_lower.startswith("/skills"):
-            return "Processing skills command..."
+            return "正在处理技能命令..."
         if cmd_lower == "/reload-mcp":
             return "Reloading MCP servers..."
         if cmd_lower == "/reload-skills" or cmd_lower == "/reload_skills":
-            return "Reloading skills..."
+            return "正在重新加载技能..."
         if cmd_lower.startswith("/browser"):
             return "Configuring browser..."
         return "Processing command..."
@@ -4000,7 +4000,7 @@ class HermesCLI:
         if ctx_len and ctx_len <= 8192:
             self._console_print()
             self._console_print(
-                f"[yellow]⚠️  Context length is only {ctx_len:,} tokens — "
+                f"[yellow]⚠️  上下文长度仅为 {ctx_len:,} tokens — "
                 f"this is likely too low for agent use with tools.[/]"
             )
             self._console_print(
@@ -4848,7 +4848,7 @@ class HermesCLI:
         lines = [
             "Hermes CLI Status",
             "",
-            f"Session ID: {self.session_id}",
+            f"会话 ID: {self.session_id}",
             f"Path: {display_hermes_home()}",
         ]
         if title:
@@ -4882,10 +4882,10 @@ class HermesCLI:
 
         try:
             from hermes_cli.skin_engine import get_active_help_header
-            header = get_active_help_header("(^_^)? Available Commands")
+            header = get_active_help_header("(^_^)? 可用命令")
         except Exception:
-            header = "(^_^)? Available Commands"
-        header = (header or "").strip() or "(^_^)? Available Commands"
+            header = "(^_^)? 可用命令"
+        header = (header or "").strip() or "(^_^)? 可用命令"
         inner_width = 55
         if len(header) > inner_width:
             header = header[:inner_width]
@@ -4901,7 +4901,7 @@ class HermesCLI:
                 ChatConsole().print(f"    [bold {_accent_hex()}]{cmd:<15}[/] [dim]-[/] {_escape(desc)}")
 
         if _skill_commands:
-            _cprint(f"\n  ⚡ {_BOLD}Skill Commands{_RST} ({len(_skill_commands)} installed):")
+            _cprint(f"\n  ⚡ {_BOLD}技能命令{_RST} ({len(_skill_commands)} 已安装):")
             for cmd, info in sorted(_skill_commands.items()):
                 ChatConsole().print(
                     f"    [bold {_accent_hex()}]{cmd:<22}[/] [dim]-[/] {_escape(info['description'])}"
@@ -4925,7 +4925,7 @@ class HermesCLI:
         
         # Header
         print()
-        title = "(^_^)/ Available Tools"
+        title = "(^_^)/ 可用工具"
         width = 78
         pad = width - len(title)
         print("+" + "-" * width + "+")
@@ -5034,7 +5034,7 @@ class HermesCLI:
         from hermes_cli.config import load_config
         self.enabled_toolsets = _get_platform_tools(load_config(), "cli")
         self.new_session()
-        _cprint(f"{_DIM}Session reset. New tool configuration is active.{_RST}")
+        _cprint(f"{_DIM}会话已重置。新的工具配置已生效。{_RST}")
 
     def show_toolsets(self):
         """Display available toolsets with kawaii ASCII art."""
@@ -5042,7 +5042,7 @@ class HermesCLI:
         
         # Header
         print()
-        title = "(^_^)b Available Toolsets"
+        title = "(^_^)b 可用工具集"
         width = 58
         pad = width - len(title)
         print("+" + "-" * width + "+")
@@ -5076,8 +5076,8 @@ class HermesCLI:
         profile_name = get_active_profile_name()
 
         print()
-        print(f"  Profile: {profile_name}")
-        print(f"  Home:    {display}")
+        print(f"  配置文件： {profile_name}")
+        print(f"  主目录：    {display}")
         print()
 
     def show_config(self):
@@ -5098,36 +5098,36 @@ class HermesCLI:
         api_key_display = '********' + self.api_key[-4:] if self.api_key and len(self.api_key) > 4 else 'Not set!'
         
         print()
-        title = "(^_^) Configuration"
+        title = "(^_^) 配置信息"
         width = 50
         pad = width - len(title)
         print("+" + "-" * width + "+")
         print("|" + " " * (pad // 2) + title + " " * (pad - pad // 2) + "|")
         print("+" + "-" * width + "+")
         print()
-        print("  -- Model --")
-        print(f"  Model:     {self.model}")
+        print("  -- 模型 --")
+        print(f"  模型：     {self.model}")
         print(f"  Base URL:  {self.base_url}")
         print(f"  API Key:   {api_key_display}")
         print()
-        print("  -- Terminal --")
-        print(f"  Environment:  {terminal_env}")
+        print("  -- 终端 --")
+        print(f"  环境：  {terminal_env}")
         if terminal_env == "ssh":
             ssh_host = os.getenv("TERMINAL_SSH_HOST", "not set")
             ssh_user = os.getenv("TERMINAL_SSH_USER", "not set")
             ssh_port = os.getenv("TERMINAL_SSH_PORT", "22")
-            print(f"  SSH Target:   {ssh_user}@{ssh_host}:{ssh_port}")
-        print(f"  Working Dir:  {terminal_cwd}")
-        print(f"  Timeout:      {terminal_timeout}s")
+            print(f"  SSH 目标：   {ssh_user}@{ssh_host}:{ssh_port}")
+        print(f"  工作目录：  {terminal_cwd}")
+        print(f"  超时时间：      {terminal_timeout}s")
         print()
-        print("  -- Agent --")
-        print(f"  Max Turns:  {self.max_turns}")
-        print(f"  Toolsets:   {', '.join(self.enabled_toolsets) if self.enabled_toolsets else 'all'}")
-        print(f"  Verbose:    {self.verbose}")
+        print("  -- 代理 --")
+        print(f"  最大轮数：  {self.max_turns}")
+        print(f"  工具集：   {', '.join(self.enabled_toolsets) if self.enabled_toolsets else '全部'}")
+        print(f"  详细模式：    {self.verbose}")
         print()
-        print("  -- Session --")
-        print(f"  Started:     {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"  Config File: {config_path} {config_status}")
+        print("  -- 会话 --")
+        print(f"  启动时间：     {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"  配置文件： {config_path} {config_status}")
         print()
     
     def _list_recent_sessions(self, limit: int = 10) -> list[dict[str, Any]]:
@@ -5189,9 +5189,9 @@ class HermesCLI:
             if not hidden_tool_messages:
                 return
 
-            noun = "message" if hidden_tool_messages == 1 else "messages"
-            print("\n  [Tools]")
-            print(f"    ({hidden_tool_messages} tool {noun} hidden)")
+            noun = "条消息" if hidden_tool_messages == 1 else "条消息"
+            print("\n  [工具]")
+            print(f"    ({hidden_tool_messages} 条工具消息已隐藏)")
             hidden_tool_messages = 0
 
         print()
@@ -6763,7 +6763,7 @@ class HermesCLI:
             else:
                 # Show current title and session ID if no argument given
                 if self._session_db:
-                    _cprint(f"  Session ID: {self.session_id}")
+                    _cprint(f"  会话 ID: {self.session_id}")
                     session = self._session_db.get_session(self.session_id)
                     if session and session.get("title"):
                         _cprint(f"  Title: {session['title']}")
@@ -6991,7 +6991,7 @@ class HermesCLI:
                 )
                 if msg:
                     skill_name = _skill_commands[base_cmd]["name"]
-                    print(f"\n⚡ Loading skill: {skill_name}")
+                    print(f"\n⚡ 正在加载技能: {skill_name}")
                     if hasattr(self, '_pending_input'):
                         self._pending_input.put(msg)
                 else:
@@ -7025,7 +7025,7 @@ class HermesCLI:
                     if full_name == typed_base:
                         # Already an exact token — no expansion possible; fall through
                         _cprint(f"\033[1;31mUnknown command: {cmd_lower}{_RST}")
-                        _cprint(f"{_DIM}{_ACCENT}Type /help for available commands{_RST}")
+                        _cprint(f"{_DIM}{_ACCENT}输入 /help 查看可用命令{_RST}")
                     else:
                         remainder = cmd_original.strip()[len(typed_base):]
                         full_cmd = full_name + remainder
@@ -7035,7 +7035,7 @@ class HermesCLI:
                     _cprint(f"{_DIM}Did you mean: {', '.join(sorted(matches))}?{_RST}")
                 else:
                     _cprint(f"\033[1;31mUnknown command: {cmd_lower}{_RST}")
-                    _cprint(f"{_DIM}{_ACCENT}Type /help for available commands{_RST}")
+                    _cprint(f"{_DIM}{_ACCENT}输入 /help 查看可用命令{_RST}")
         
         return True
     
@@ -7722,10 +7722,10 @@ class HermesCLI:
         # into garbled sequences like '?[33mTool progress: NEW?[0m' (#2262).
         from hermes_cli.colors import Colors as _Colors
         labels = {
-            "off": f"{_Colors.DIM}Tool progress: OFF{_Colors.RESET} — silent mode, just the final response.",
-            "new": f"{_Colors.YELLOW}Tool progress: NEW{_Colors.RESET} — show each new tool (skip repeats).",
-            "all": f"{_Colors.GREEN}Tool progress: ALL{_Colors.RESET} — show every tool call.",
-            "verbose": f"{_Colors.BOLD}{_Colors.GREEN}Tool progress: VERBOSE{_Colors.RESET} — full args, results, think blocks, and debug logs.",
+            "off": f"{_Colors.DIM}工具进度: 关闭{_Colors.RESET} — 静默模式，仅显示最终结果。",
+            "new": f"{_Colors.YELLOW}工具进度: 新增{_Colors.RESET} — 仅显示新工具（跳过重复）。",
+            "all": f"{_Colors.GREEN}工具进度: 全部{_Colors.RESET} — 显示每次工具调用。",
+            "verbose": f"{_Colors.BOLD}{_Colors.GREEN}工具进度: 详细{_Colors.RESET} — 完整参数、结果、思考块等。",
         }
         _cprint(labels.get(self.tool_progress_mode, ""))
 
@@ -8059,35 +8059,35 @@ class HermesCLI:
         )
         elapsed = format_duration_compact((datetime.now() - self.session_start).total_seconds())
 
-        print("  📊 Session Token Usage")
+        print("  📊 会话令牌使用情况")
         print(f"  {'─' * 40}")
-        print(f"  Model:                     {agent.model}")
-        print(f"  Input tokens:              {input_tokens:>10,}")
-        print(f"  Cache read tokens:         {cache_read_tokens:>10,}")
-        print(f"  Cache write tokens:        {cache_write_tokens:>10,}")
-        print(f"  Output tokens:             {output_tokens:>10,}")
+        print(f"  模型：                     {agent.model}")
+        print(f"  输入令牌：              {input_tokens:>10,}")
+        print(f"  缓存读取令牌：         {cache_read_tokens:>10,}")
+        print(f"  缓存写入令牌：        {cache_write_tokens:>10,}")
+        print(f"  输出令牌：             {output_tokens:>10,}")
         if reasoning_tokens:
-            print(f"  ↳ Reasoning (subset):      {reasoning_tokens:>10,}")
-        print(f"  Prompt tokens (total):     {prompt:>10,}")
-        print(f"  Completion tokens:         {completion:>10,}")
-        print(f"  Total tokens:              {total:>10,}")
-        print(f"  API calls:                 {calls:>10,}")
-        print(f"  Session duration:          {elapsed:>10}")
-        print(f"  Cost status:              {cost_result.status:>10}")
-        print(f"  Cost source:              {cost_result.source:>10}")
+            print(f"  ↳ 推理（子集）：      {reasoning_tokens:>10,}")
+        print(f"  提示令牌（总计）：     {prompt:>10,}")
+        print(f"  完成令牌：         {completion:>10,}")
+        print(f"  总计令牌：              {total:>10,}")
+        print(f"  API 调用次数：                 {calls:>10,}")
+        print(f"  会话时长：          {elapsed:>10}")
+        print(f"  费用状态：              {cost_result.status:>10}")
+        print(f"  费用来源：              {cost_result.source:>10}")
         if cost_result.amount_usd is not None:
             prefix = "~" if cost_result.status == "estimated" else ""
-            print(f"  Total cost:              {prefix}${float(cost_result.amount_usd):>10.4f}")
+            print(f"  总费用：              {prefix}${float(cost_result.amount_usd):>10.4f}")
         elif cost_result.status == "included":
-            print(f"  Total cost:              {'included':>10}")
+            print(f"  总费用：              {'已包含':>10}")
         else:
-            print(f"  Total cost:              {'n/a':>10}")
+            print(f"  总费用：              {'无数据':>10}")
         print(f"  {'─' * 40}")
-        print(f"  Current context:  {last_prompt:,} / {ctx_len:,} ({pct:.0f}%)")
-        print(f"  Messages:         {msg_count}")
-        print(f"  Compressions:     {compressions}")
+        print(f"  当前上下文：  {last_prompt:,} / {ctx_len:,} ({pct:.0f}%)")
+        print(f"  消息数：         {msg_count}")
+        print(f"  压缩次数：     {compressions}")
         if cost_result.status == "unknown":
-            print(f"  Note:             Pricing unknown for {agent.model}")
+            print(f"  注意：             未知定价 {agent.model}")
 
         # Account limits -- fetched off-thread with a hard timeout so slow
         # provider APIs don't hang the prompt.
@@ -8383,7 +8383,7 @@ class HermesCLI:
             from agent.skill_commands import reload_skills
 
             if not self._command_running:
-                print("🔄 Reloading skills...")
+                print("🔄 正在重新加载技能...")
 
             result = reload_skills()
             added = result.get("added", [])      # [{"name", "description"}, ...]
@@ -8391,8 +8391,8 @@ class HermesCLI:
             total = result.get("total", 0)
 
             if not added and not removed:
-                print("  No new skills detected.")
-                print(f"  📚 {total} skill(s) available")
+                print("  未检测到新技能。")
+                print(f"  📚 共 {total} 个可用技能")
                 return
 
             def _fmt_line(item: dict) -> str:
@@ -8401,14 +8401,14 @@ class HermesCLI:
                 return f"    - {nm}: {desc}" if desc else f"    - {nm}"
 
             if added:
-                print("  ➕ Added Skills:")
+                print("  ➕ 新增技能：")
                 for item in added:
                     print(f"  {_fmt_line(item)}")
             if removed:
-                print("  ➖ Removed Skills:")
+                print("  ➖ 移除技能：")
                 for item in removed:
                     print(f"  {_fmt_line(item)}")
-            print(f"  📚 {total} skill(s) available")
+            print(f"  📚 共 {total} 个可用技能")
 
             # Queue a one-shot note for the NEXT user turn. The CLI's agent
             # loop prepends ``_pending_skills_reload_note`` (if set) to the
@@ -10372,8 +10372,8 @@ class HermesCLI:
             pass
         if self.preloaded_skills and not self._startup_skills_line_shown:
             skills_label = ", ".join(self.preloaded_skills)
-            self._console_print(
-                f"[bold {_accent_hex()}]Activated skills:[/] {skills_label}"
+            ChatConsole().print(
+                f"[bold {_accent_hex()}]已激活技能：[/] {skills_label}"
             )
             self._startup_skills_line_shown = True
         self._console_print()
@@ -11758,7 +11758,7 @@ class HermesCLI:
                 return []
             stage = state.get("stage", "provider")
             if stage == "provider":
-                title = "⚙ Model Picker — Select Provider"
+                title = "⚙ 模型选择器 — 选择提供商"
                 choices = []
                 _providers = state.get("providers")
                 for p in _providers if isinstance(_providers, list) else []:

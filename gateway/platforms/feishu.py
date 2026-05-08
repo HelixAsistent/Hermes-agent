@@ -107,6 +107,7 @@ try:
     from lark_oapi.core.model import BaseRequest
     from lark_oapi.event.callback.model.p2_card_action_trigger import (
         CallBackCard,
+        CallBackToast,
         P2CardActionTriggerResponse,
     )
     from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
@@ -117,6 +118,7 @@ except ImportError:
     FEISHU_AVAILABLE = False
     lark = None  # type: ignore[assignment]
     CallBackCard = None  # type: ignore[assignment]
+    CallBackToast = None  # type: ignore[assignment]
     P2CardActionTriggerResponse = None  # type: ignore[assignment]
     EventDispatcherHandler = None  # type: ignore[assignment]
     FeishuWSClient = None  # type: ignore[assignment]
@@ -2357,29 +2359,41 @@ class FeishuAdapter(BasePlatformAdapter):
     def _on_card_action_trigger(self, data: Any) -> Any:
         """Handle card-action callback from the Feishu SDK (synchronous).
 
-        For approval actions: parses the event once, returns the resolved card
-        inline (the only reliable way to sync all clients), and schedules a
-        lightweight async method to actually unblock the agent.
-
-        For other card actions: delegates to ``_handle_card_action_event``.
+        For approval actions: schedules async resolution and returns a plain
+        dict toast response to avoid SDK serialization issues (200340 errors).
+        For other card actions: delegates to async handler and returns empty dict.
         """
         loop = self._loop
         if not self._loop_accepts_callbacks(loop):
             logger.warning("[Feishu] Dropping card action before adapter loop is ready")
-            return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
+            return None
 
         event = getattr(data, "event", None)
         action = getattr(event, "action", None)
         action_value = getattr(action, "value", {}) or {}
         hermes_action = action_value.get("hermes_action") if isinstance(action_value, dict) else None
+        approval_id = action_value.get("approval_id") if isinstance(action_value, dict) else None
 
-        if hermes_action:
-            return self._handle_approval_card_action(event=event, action_value=action_value, loop=loop)
+        if hermes_action and approval_id is not None:
+            choice = _APPROVAL_CHOICE_MAP.get(hermes_action, "deny")
+            operator = getattr(event, "operator", None)
+            open_id = str(getattr(operator, "open_id", "") or "")
+            user_name = self._get_cached_sender_name(open_id) or open_id
+
+            self._submit_on_loop(loop, self._resolve_and_update_card(approval_id, choice, user_name))
+
+            # Return SDK object to ensure correct serialization format
+            resp = P2CardActionTriggerResponse()
+            if CallBackToast is not None:
+                toast = CallBackToast()
+                icon = "✅" if choice != "deny" else "❌"
+                toast.type = "success" if choice != "deny" else "warning"
+                toast.content = f"{icon} {_APPROVAL_LABEL_MAP.get(choice, '已处理')}"
+                resp.toast = toast
+            return resp
 
         self._submit_on_loop(loop, self._handle_card_action_event(data))
-        if P2CardActionTriggerResponse is None:
-            return None
-        return P2CardActionTriggerResponse()
+        return P2CardActionTriggerResponse() if P2CardActionTriggerResponse else None
 
     @staticmethod
     def _loop_accepts_callbacks(loop: Any) -> bool:
@@ -2403,17 +2417,55 @@ class FeishuAdapter(BasePlatformAdapter):
         open_id = str(getattr(operator, "open_id", "") or "")
         user_name = self._get_cached_sender_name(open_id) or open_id
 
-        self._submit_on_loop(loop, self._resolve_approval(approval_id, choice, user_name))
+        # Schedule async approval resolution and card update
+        self._submit_on_loop(
+            loop, self._resolve_and_update_card(approval_id, choice, user_name)
+        )
 
-        if P2CardActionTriggerResponse is None:
-            return None
-        response = P2CardActionTriggerResponse()
-        if CallBackCard is not None:
-            card = CallBackCard()
-            card.type = "raw"
-            card.data = self._build_resolved_approval_card(choice=choice, user_name=user_name)
-            response.card = card
-        return response
+        # 返回空 Response 对象（SDK 序列化为 "{}"），避免 200240/200340 回调格式错误
+        return P2CardActionTriggerResponse() if P2CardActionTriggerResponse is not None else None
+
+    async def _resolve_and_update_card(self, approval_id: Any, choice: str, user_name: str) -> None:
+        """Resolve approval and update the original card asynchronously."""
+        # Grab message_id BEFORE _resolve_approval pops the state
+        state = self._approval_state.get(approval_id)
+        message_id = state.get("message_id") if state else None
+
+        # Resolve the approval to unblock the agent
+        await self._resolve_approval(approval_id, choice, user_name)
+
+        # Update the card to show resolved state
+        if message_id:
+            await self._update_approval_card(message_id, choice, user_name)
+
+    async def _update_approval_card(
+        self, message_id: str, choice: str, user_name: str,
+    ) -> None:
+        """Replace the approval card with a resolved status card."""
+        if not self._client or not message_id:
+            return
+        icon = "❌" if choice == "deny" else "✅"
+        label = _APPROVAL_LABEL_MAP.get(choice, "Resolved")
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"content": f"{icon} {label}", "tag": "plain_text"},
+                "template": "red" if choice == "deny" else "green",
+            },
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": f"{icon} **{label}** by {user_name}",
+                },
+            ],
+        }
+        try:
+            payload = json.dumps(card, ensure_ascii=False)
+            body = self._build_update_message_body(msg_type="interactive", content=payload)
+            request = self._build_update_message_request(message_id=message_id, request_body=body)
+            await asyncio.to_thread(self._client.im.v1.message.update, request)
+        except Exception as exc:
+            logger.warning("[Feishu] Failed to update approval card %s: %s", message_id, exc)
 
     async def _resolve_approval(self, approval_id: Any, choice: str, user_name: str) -> None:
         """Pop approval state and unblock the waiting agent thread."""

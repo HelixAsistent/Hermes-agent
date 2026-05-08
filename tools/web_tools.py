@@ -119,73 +119,34 @@ def _load_web_config() -> dict:
         return {}
 
 def _get_backend() -> str:
-    """Determine which web backend to use (shared fallback).
+    """Determine which web backend to use.
 
     Reads ``web.backend`` from config.yaml (set by ``hermes tools``).
     Falls back to whichever API key is present for users who configured
     keys manually without running setup.
+
+    If no API backend is configured but Scrapling is available, falls back
+    to local Scrapling direct extraction (no API key required).
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs"):
+    if configured in ("parallel", "firecrawl", "tavily", "exa", "scrapling"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
     # available backend. Firecrawl also counts as available when the managed
     # tool gateway is configured for Nous subscribers.
-    # Free-tier backends (searxng / brave-free / ddgs) trail the paid ones so
-    # existing paid setups are unaffected.
     backend_candidates = (
         ("firecrawl", _has_env("FIRECRAWL_API_KEY") or _has_env("FIRECRAWL_API_URL") or _is_tool_gateway_ready()),
         ("parallel", _has_env("PARALLEL_API_KEY")),
         ("tavily", _has_env("TAVILY_API_KEY")),
         ("exa", _has_env("EXA_API_KEY")),
-        ("searxng", _has_env("SEARXNG_URL")),
-        ("brave-free", _has_env("BRAVE_SEARCH_API_KEY")),
-        ("ddgs", _ddgs_package_importable()),
+        ("scrapling", _is_scrapling_available()),
     )
     for backend, available in backend_candidates:
         if available:
             return backend
 
     return "firecrawl"  # default (backward compat)
-
-
-def _get_search_backend() -> str:
-    """Determine which backend to use for web_search specifically.
-
-    Selection priority:
-    1. ``web.search_backend`` (per-capability override)
-    2. ``web.backend`` (shared fallback — existing behavior)
-    3. Auto-detect from env vars
-
-    This enables using different providers for search vs extract
-    (e.g. SearXNG for search + Firecrawl for extract).
-    """
-    return _get_capability_backend("search")
-
-
-def _get_extract_backend() -> str:
-    """Determine which backend to use for web_extract specifically.
-
-    Selection priority:
-    1. ``web.extract_backend`` (per-capability override)
-    2. ``web.backend`` (shared fallback — existing behavior)
-    3. Auto-detect from env vars
-    """
-    return _get_capability_backend("extract")
-
-
-def _get_capability_backend(capability: str) -> str:
-    """Shared helper for per-capability backend selection.
-
-    Reads ``web.{capability}_backend`` from config; if set and available,
-    uses it. Otherwise falls through to the shared ``_get_backend()``.
-    """
-    cfg = _load_web_config()
-    specific = (cfg.get(f"{capability}_backend") or "").lower().strip()
-    if specific and _is_backend_available(specific):
-        return specific
-    return _get_backend()
 
 
 def _is_backend_available(backend: str) -> bool:
@@ -198,29 +159,18 @@ def _is_backend_available(backend: str) -> bool:
         return check_firecrawl_api_key()
     if backend == "tavily":
         return _has_env("TAVILY_API_KEY")
-    if backend == "searxng":
-        return _has_env("SEARXNG_URL")
-    if backend == "brave-free":
-        return _has_env("BRAVE_SEARCH_API_KEY")
-    if backend == "ddgs":
-        return _ddgs_package_importable()
+    if backend == "scrapling":
+        return _is_scrapling_available()
     return False
 
 
-def _ddgs_package_importable() -> bool:
-    """Return True when the ``ddgs`` Python package can be imported.
-
-    ddgs is the only backend whose availability is driven by a package
-    presence rather than an env var / config entry.  Wrapped in a helper
-    so auto-detect and ``_is_backend_available`` share the same check
-    (and tests can monkeypatch a single symbol).
-    """
+def _is_scrapling_available() -> bool:
+    """Check if Scrapling library is installed and available."""
     try:
-        import ddgs  # noqa: F401
+        from scrapling import StealthyFetcher
         return True
     except ImportError:
         return False
-
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
 
 _firecrawl_client = None
@@ -284,7 +234,9 @@ def _firecrawl_backend_help_suffix() -> str:
 
 
 def _web_requires_env() -> list[str]:
-    """Return tool metadata env vars for the currently enabled web backends."""
+    """Return tool metadata env vars for the currently enabled web backends.
+    Scrapling requires no API keys since it runs locally.
+    """
     requires = [
         "EXA_API_KEY",
         "PARALLEL_API_KEY",
@@ -292,6 +244,10 @@ def _web_requires_env() -> list[str]:
         "FIRECRAWL_API_KEY",
         "FIRECRAWL_API_URL",
     ]
+    configured_backend = _get_backend()
+    if configured_backend == "scrapling":
+        # No env vars needed for local Scrapling extraction
+        return []
     if managed_nous_tools_enabled():
         requires.extend(
             [
@@ -465,6 +421,90 @@ def _normalize_tavily_documents(response: dict, fallback_url: str = "") -> List[
     return documents
 
 
+# ─── Scrapling Local Extraction ────────────────────────────────────────────────
+
+async def _scrapling_extract(urls: List[str]) -> List[Dict[str, Any]]:
+    """Extract content from URLs using local Scrapling library (no API key needed).
+
+    Scrapling provides built-in stealth against bot detection and automatic retries,
+    making it ideal for scraping sites that block normal requests.
+
+    This uses the full StealthyFetcher backend (Playwright Chromium-based) which runs
+    a real browser for maximum stealth against advanced anti-bot detection.
+    """
+    from scrapling import StealthyFetcher
+    from tools.interrupt import is_interrupted
+
+    logger.info("Scrapling extract (local StealthyFetcher browser): %d URL(s)", len(urls))
+    results: List[Dict[str, Any]] = []
+
+    # Use StealthyFetcher with default stealth settings
+    fetcher = StealthyFetcher()
+    for url in urls:
+        if is_interrupted():
+            results.append({"url": url, "error": "Interrupted", "title": ""})
+            continue
+
+        # Website policy check — block before fetching
+        blocked = check_website_access(url)
+        if blocked:
+            logger.info("Blocked Scrapling extract for %s by rule %s", blocked["host"], blocked["rule"])
+            results.append({
+                "url": url, "title": "", "content": "",
+                "error": blocked["message"],
+                "blocked_by_policy": {"host": blocked["host"], "rule": blocked["rule"], "source": blocked["source"]},
+            })
+            continue
+
+        try:
+            # Scrapling automatically handles retries and stealth
+            logger.info("Scraping with Scrapling (StealthyFetcher browser): %s", url)
+            # Run synchronous fetch in thread with 60s timeout
+            response = await asyncio.wait_for(
+                asyncio.to_thread(fetcher.fetch, url, timeout=30000),
+                timeout=60,
+            )
+
+            # Extract content from response
+            # Scrapling has built-in stealth that bypasses most anti-bot protection
+            full_html = response.html_content
+            # Get title from HTML
+            title = response.css("title").extract_first().strip() if response.css("title") else ""
+            # Extract title tag content (strip the <title> tags)
+            if title.startswith("<title>") and title.endswith("</title>"):
+                title = title[7:-8].strip()
+
+            # Scrapling automatically converts relative URLs to absolute
+            # We just extract the full HTML content (similar to Firecrawl html format)
+            results.append({
+                "url": response.url,
+                "title": title,
+                "content": full_html,
+                "raw_content": full_html,
+                "metadata": {"sourceURL": response.url, "title": title},
+            })
+            logger.info("Scrapling extract succeeded: %s (%d chars)", url, len(full_html))
+
+        except asyncio.TimeoutError:
+            logger.warning("Scrapling extract timed out for %s", url)
+            results.append({
+                "url": url, "title": "", "content": "",
+                "error": "Scrape timed out after 60s — page may be too large or unresponsive.",
+            })
+        except Exception as e:
+            logger.debug("Scrapling extract failed for %s: %s", url, str(e))
+            results.append({
+                "url": url,
+                "title": "",
+                "content": "",
+                "raw_content": "",
+                "error": f"Scrapling extract failed: {str(e)}"
+            })
+
+    return results
+
+
+# ─── Helpers ───────────────────────────────────────────────────────────────────
 def _to_plain_object(value: Any) -> Any:
     """Convert SDK objects to plain python data structures when possible."""
     if value is None:
@@ -592,8 +632,8 @@ async def process_content_with_llm(
     to intelligently extract key information and create markdown summaries,
     significantly reducing token usage while preserving all important information.
     
-    For very large content (>500k chars), uses chunked processing with synthesis.
-    For extremely large content (>2M chars), refuses to process entirely.
+    For very large content (greater than 500k chars), uses chunked processing with synthesis.
+    For extremely large content (greater than 2M chars), refuses to process entirely.
     
     Args:
         content (str): The raw content to process
@@ -762,10 +802,8 @@ Create a markdown summary that captures all key information in a well-organized,
                 "temperature": 0.1,
                 "max_tokens": max_tokens,
                 # No explicit timeout — async_call_llm reads auxiliary.web_extract.timeout
-                # from config.yaml. Fresh configs ship with 360s; if the key is absent
-                # the runtime default is 30s (_DEFAULT_AUX_TIMEOUT in
-                # agent/auxiliary_client.py). Users with slow local models should set
-                # or increase auxiliary.web_extract.timeout in config.yaml.
+                # from config (default 360s / 6min).  Users with slow local models can
+                # increase it in config.yaml.
             }
             if extra_body:
                 call_kwargs["extra_body"] = extra_body
@@ -1193,8 +1231,8 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         if is_interrupted():
             return tool_error("Interrupted", success=False)
 
-        # Dispatch to the configured search backend
-        backend = _get_search_backend()
+        # Dispatch to the configured backend
+        backend = _get_backend()
         if backend == "parallel":
             response_data = _parallel_search(query, limit)
             debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
@@ -1206,36 +1244,6 @@ def web_search_tool(query: str, limit: int = 5) -> str:
 
         if backend == "exa":
             response_data = _exa_search(query, limit)
-            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
-            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
-            debug_call_data["final_response_size"] = len(result_json)
-            _debug.log_call("web_search_tool", debug_call_data)
-            _debug.save()
-            return result_json
-
-        if backend == "searxng":
-            from tools.web_providers.searxng import SearXNGSearchProvider
-            response_data = SearXNGSearchProvider().search(query, limit)
-            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
-            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
-            debug_call_data["final_response_size"] = len(result_json)
-            _debug.log_call("web_search_tool", debug_call_data)
-            _debug.save()
-            return result_json
-
-        if backend == "brave-free":
-            from tools.web_providers.brave_free import BraveFreeSearchProvider
-            response_data = BraveFreeSearchProvider().search(query, limit)
-            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
-            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
-            debug_call_data["final_response_size"] = len(result_json)
-            _debug.log_call("web_search_tool", debug_call_data)
-            _debug.save()
-            return result_json
-
-        if backend == "ddgs":
-            from tools.web_providers.ddgs import DDGSSearchProvider
-            response_data = DDGSSearchProvider().search(query, limit)
             debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
             result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
             debug_call_data["final_response_size"] = len(result_json)
@@ -1380,7 +1388,7 @@ async def web_extract_tool(
         if not safe_urls:
             results = []
         else:
-            backend = _get_extract_backend()
+            backend = _get_backend()
 
             if backend == "parallel":
                 results = await _parallel_extract(safe_urls)
@@ -1393,14 +1401,8 @@ async def web_extract_tool(
                     "include_images": False,
                 })
                 results = _normalize_tavily_documents(raw, fallback_url=safe_urls[0] if safe_urls else "")
-            elif backend in ("searxng", "brave-free", "ddgs"):
-                # These backends are search-only — they cannot extract URL content
-                _label = {"searxng": "SearXNG", "brave-free": "Brave Search (free tier)", "ddgs": "DuckDuckGo (ddgs)"}[backend]
-                return json.dumps({
-                    "success": False,
-                    "error": f"{_label} is a search-only backend and cannot extract URL content. "
-                             "Set web.extract_backend to firecrawl, tavily, exa, or parallel.",
-                }, ensure_ascii=False)
+            elif backend == "scrapling":
+                results = await _scrapling_extract(safe_urls)
             else:
                 # ── Firecrawl extraction ──
                 # Determine requested formats for Firecrawl v2
@@ -1776,15 +1778,6 @@ async def web_crawl_tool(
             _debug.save()
             return cleaned_result
 
-        # SearXNG / Brave Search (free tier) / DuckDuckGo (ddgs) are search-only — they cannot crawl
-        if backend in ("searxng", "brave-free", "ddgs"):
-            _label = {"searxng": "SearXNG", "brave-free": "Brave Search (free tier)", "ddgs": "DuckDuckGo (ddgs)"}[backend]
-            return json.dumps({
-                "error": f"{_label} is a search-only backend and cannot crawl URLs. "
-                         "Set FIRECRAWL_API_KEY for crawling, or use web_search instead.",
-                "success": False,
-            }, ensure_ascii=False)
-
         # web_crawl requires Firecrawl or the Firecrawl tool-gateway — Parallel has no crawl API
         if not check_firecrawl_api_key():
             return json.dumps({
@@ -2080,12 +2073,9 @@ def check_firecrawl_api_key() -> bool:
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available."""
     configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs"):
+    if configured in ("exa", "parallel", "firecrawl", "tavily"):
         return _is_backend_available(configured)
-    return any(
-        _is_backend_available(backend)
-        for backend in ("exa", "parallel", "firecrawl", "tavily", "searxng", "brave-free", "ddgs")
-    )
+    return any(_is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily"))
 
 
 def check_auxiliary_model() -> bool:
@@ -2110,6 +2100,7 @@ if __name__ == "__main__":
     firecrawl_url_available = bool(os.getenv("FIRECRAWL_API_URL", "").strip())
     nous_available = check_auxiliary_model()
     default_summarizer_model = _get_default_summarizer_model()
+    scrapling_available = _is_scrapling_available()
 
     if web_available:
         backend = _get_backend()
@@ -2120,12 +2111,8 @@ if __name__ == "__main__":
             print("   Using Parallel API (https://parallel.ai)")
         elif backend == "tavily":
             print("   Using Tavily API (https://tavily.com)")
-        elif backend == "searxng":
-            print(f"   Using SearXNG (search only): {os.getenv('SEARXNG_URL', '').strip()}")
-        elif backend == "brave-free":
-            print("   Using Brave Search free tier (search only)")
-        elif backend == "ddgs":
-            print("   Using DuckDuckGo via ddgs package (search only)")
+        elif backend == "scrapling":
+            print("   Using local Scrapling (no API key required)")
         else:
             if firecrawl_url_available:
                 print(f"   Using self-hosted Firecrawl: {os.getenv('FIRECRAWL_API_URL').strip().rstrip('/')}")
@@ -2136,11 +2123,15 @@ if __name__ == "__main__":
             else:
                 print("   Firecrawl backend selected but not configured")
     else:
-        print("❌ No web search backend configured")
-        print(
-            "Set EXA_API_KEY, PARALLEL_API_KEY, TAVILY_API_KEY, FIRECRAWL_API_KEY, FIRECRAWL_API_URL"
-            f"{_firecrawl_backend_help_suffix()}"
-        )
+        if scrapling_available:
+            print("✅ No API keys configured, but Scrapling is installed")
+            print("   Falling back to local extraction with Scrapling (works without API keys)")
+        else:
+            print("❌ No web search backend configured")
+            print(
+                "Set EXA_API_KEY, PARALLEL_API_KEY, TAVILY_API_KEY, FIRECRAWL_API_KEY, FIRECRAWL_API_URL"
+                f"{_firecrawl_backend_help_suffix()}"
+            )
 
     if not nous_available:
         print("❌ No auxiliary model available for LLM content processing")
@@ -2148,19 +2139,18 @@ if __name__ == "__main__":
         print("⚠️  Without an auxiliary model, LLM content processing will be disabled")
     else:
         print(f"✅ Auxiliary model available: {default_summarizer_model}")
-
-    if not web_available:
+    if not web_available and not scrapling_available:
         exit(1)
-
     print("🛠️  Web tools ready for use!")
     
     if nous_available:
         print(f"🧠 LLM content processing available with {default_summarizer_model}")
         print(f"   Default min length for processing: {DEFAULT_MIN_LENGTH_FOR_SUMMARIZATION} chars")
-    
+    if scrapling_available:
+        print("🕵️  Scrapling stealth scraping available (local, no API key needed)")
+
     # Show debug mode status
     if _debug.active:
-        print(f"🐛 Debug mode ENABLED - Session ID: {_debug.session_id}")
         print(f"   Debug logs will be saved to: {_debug.log_dir}/web_tools_debug_{_debug.session_id}.json")
     else:
         print("🐛 Debug mode disabled (set WEB_TOOLS_DEBUG=true to enable)")
