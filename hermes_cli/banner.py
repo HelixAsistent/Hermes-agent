@@ -334,10 +334,10 @@ def format_banner_version_label() -> str:
     ahead = int(state.get("ahead") or 0)
 
     if ahead <= 0 or upstream == local:
-        return f"{base} · upstream {upstream}"
+        return f"{base} · 上游 {upstream}"
 
-    carried_word = "commit" if ahead == 1 else "commits"
-    return f"{base} · upstream {upstream} · local {local} (+{ahead} carried {carried_word})"
+    carried_word = "提交" if ahead == 1 else "提交"
+    return f"{base} · 上游 {upstream} · 本地 {local} (+{ahead} 个待推送 {carried_word})"
 
 
 # =========================================================================
@@ -388,12 +388,66 @@ def _format_context_length(tokens: int) -> str:
 def _display_toolset_name(toolset_name: str) -> str:
     """Normalize internal/legacy toolset identifiers for banner display."""
     if not toolset_name:
-        return "unknown"
-    return (
+        return "未知"
+    name = (
         toolset_name[:-6]
         if toolset_name.endswith("_tools")
         else toolset_name
     )
+    # 工具集名称汉化映射
+    _toolset_map = {
+        "browser": "浏览器",
+        "browser-cdp": "浏览器调试",
+        "camofox-browser": "Camofox浏览器",
+        "clarify": "询问确认",
+        "code_execution": "代码执行",
+        "cronjob": "定时任务",
+        "delegation": "任务委托",
+        "discord": "Discord",
+        "discord_admin": "Discord管理",
+        "email": "电子邮件",
+        "feishu": "飞书",
+        "file": "文件操作",
+        "github": "代码仓库",
+        "hermes-yuanbao": "元宝助手",
+        "homeassistant": "智能家居",
+        "image_gen": "图像生成",
+        "kanban": "看板管理",
+        "memory": "记忆管理",
+        "messaging": "消息通讯",
+        "mcp": "MCP协议",
+        "mixture_of_agents": "混合代理",
+        "moa": "混合代理",
+        "note-taking": "笔记记录",
+        "obsidian": "Obsidian笔记",
+        "plugins": "插件系统",
+        "productivity": "效率工具",
+        "profiles": "配置管理",
+        "red-teaming": "安全测试",
+        "research": "研究工具",
+        "rl": "强化学习",
+        "search": "搜索工具",
+        "session_search": "会话搜索",
+        "skills": "技能管理",
+        "smart-home": "智能家居",
+        "social-media": "社交媒体",
+        "software-development": "软件开发",
+        "spotify": "Spotify音乐",
+        "terminal": "终端命令",
+        "text-to-speech": "语音合成",
+        "todo": "待办事项",
+        "tts": "语音合成",
+        "vision": "视觉分析",
+        "vision_analyze": "图像分析",
+        "web": "网页工具",
+        "web_extract": "网页提取",
+        "web-scraping": "网页抓取",
+        "wechat": "微信",
+        "yuanbao": "元宝助手",
+        "other": "其他工具",
+        "unknown": "未知工具",
+    }
+    return _toolset_map.get(name, name)
 
 
 def build_welcome_banner(console: Console, model: str, cwd: str,
@@ -464,10 +518,10 @@ def build_welcome_banner(console: Console, model: str, cwd: str,
     left_lines.append(f"[{accent}]{model_short}[/]{ctx_str} [dim {dim}]·[/] [dim {dim}]Nous Research[/]")
     left_lines.append(f"[dim {dim}]{cwd}[/]")
     if session_id:
-        left_lines.append(f"[dim {session_color}]Session: {session_id}[/]")
+        left_lines.append(f"[dim {session_color}]会话: {session_id}[/]")
     left_content = "\n".join(left_lines)
 
-    right_lines = [f"[bold {accent}]Available Tools[/]"]
+    right_lines = [f"[bold {accent}]可用工具[/]"]
     toolsets_dict: Dict[str, list] = {}
 
     for tool in tools:
@@ -524,7 +578,7 @@ def build_welcome_banner(console: Console, model: str, cwd: str,
         right_lines.append(f"[dim {dim}]{toolset}:[/] {tools_str}")
 
     if remaining_toolsets > 0:
-        right_lines.append(f"[dim {dim}](and {remaining_toolsets} more toolsets...)[/]")
+        right_lines.append(f"[dim {dim}](还有 {remaining_toolsets} 个工具集...)[/]")
 
     # MCP Servers section (only if configured)
     try:
@@ -535,7 +589,7 @@ def build_welcome_banner(console: Console, model: str, cwd: str,
 
     if mcp_status:
         right_lines.append("")
-        right_lines.append(f"[bold {accent}]MCP Servers[/]")
+        right_lines.append(f"[bold {accent}]MCP 服务器[/]")
         for srv in mcp_status:
             if srv["connected"]:
                 right_lines.append(
@@ -549,30 +603,64 @@ def build_welcome_banner(console: Console, model: str, cwd: str,
                 )
 
     right_lines.append("")
-    right_lines.append(f"[bold {accent}]Available Skills[/]")
+    right_lines.append(f"[bold {accent}]可用技能[/]")
     skills_by_category = get_available_skills()
     total_skills = sum(len(s) for s in skills_by_category.values())
 
     if skills_by_category:
+        # 技能分类名称汉化映射
+        _category_map = {
+            "autonomous-ai-agents": "AI代理",
+            "browser-automation": "浏览器自动化",
+            "creative": "创意设计",
+            "data-science": "数据科学",
+            "devops": "运维开发",
+            "email": "电子邮件",
+            "gaming": "游戏娱乐",
+            "github": "代码仓库",
+            "leisure": "生活休闲",
+            "mcp": "MCP协议",
+            "media": "媒体处理",
+            "messaging": "消息通讯",
+            "mlops": "机器学习运维",
+            "mlops-cloud": "云机器学习",
+            "mlops-evaluation": "模型评估",
+            "mlops-inference": "模型推理",
+            "mlops-models": "模型架构",
+            "mlops-research": "研究工具",
+            "mlops-training": "模型训练",
+            "note-taking": "笔记记录",
+            "private-aggregated-search-cn": "聚合搜索",
+            "productivity": "效率工具",
+            "red-teaming": "安全测试",
+            "research": "学术研究",
+            "smart-home": "智能家居",
+            "social-media": "社交媒体",
+            "software-development": "软件开发",
+            "web-scraping": "网页抓取",
+            "yuanbao": "元宝助手",
+            "general": "通用技能",
+        }
         for category in sorted(skills_by_category.keys()):
             skill_names = sorted(skills_by_category[category])
             if len(skill_names) > 8:
                 display_names = skill_names[:8]
-                skills_str = ", ".join(display_names) + f" +{len(skill_names) - 8} more"
+                skills_str = ", ".join(display_names) + f" +{len(skill_names) - 8} 个更多"
             else:
                 skills_str = ", ".join(skill_names)
             if len(skills_str) > 50:
                 skills_str = skills_str[:47] + "..."
-            right_lines.append(f"[dim {dim}]{category}:[/] [{text}]{skills_str}[/]")
+            display_category = _category_map.get(category, category)
+            right_lines.append(f"[dim {dim}]{display_category}:[/] [{text}]{skills_str}[/]")
     else:
-        right_lines.append(f"[dim {dim}]No skills installed[/]")
+        right_lines.append(f"[dim {dim}]未安装技能[/]")
 
     right_lines.append("")
     mcp_connected = sum(1 for s in mcp_status if s["connected"]) if mcp_status else 0
-    summary_parts = [f"{len(tools)} tools", f"{total_skills} skills"]
+    summary_parts = [f"{len(tools)} 个工具", f"{total_skills} 个技能"]
     if mcp_connected:
-        summary_parts.append(f"{mcp_connected} MCP servers")
-    summary_parts.append("/help for commands")
+        summary_parts.append(f"{mcp_connected} 个 MCP 服务器")
+    summary_parts.append("输入 /help 查看命令")
     # Show active profile name when not 'default'
     try:
         from hermes_cli.profiles import get_active_profile_name
