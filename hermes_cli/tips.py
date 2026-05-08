@@ -54,7 +54,7 @@ TIPS = [
     "Combine multiple references: \"Review @file:main.py and @file:test.py for consistency.\"",
 
     # --- Keybindings ---
-    "Alt+Enter (或 Ctrl+J) 插入换行符，用于多行输入。",
+"Alt+Enter (或 Ctrl+J) 插入换行符，用于多行输入。",
     "Ctrl+C 中断代理。2秒内双击强制退出。",
     "Ctrl+Z 将 Hermes 挂起到后台 — 在 shell 中运行 fg 恢复。",
     "Tab 接受自动建议或自动补全斜杠命令。",
