@@ -12,8 +12,10 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import (
+    BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    SendResult,
     TopicProfileConfigError,
     resolve_topic_profile,
 )
@@ -142,6 +144,28 @@ def _source(**overrides):
     }
     data.update(overrides)
     return SessionSource(**data)
+
+
+class _KeyCapturingAdapter(BasePlatformAdapter):
+    def __init__(self, config=None):
+        super().__init__(config or PlatformConfig(enabled=True, token="test"), Platform.TELEGRAM)
+        self.captured_session_key = None
+
+    async def connect(self):
+        return True
+
+    async def disconnect(self):
+        return None
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        return SendResult(success=True, message_id="1")
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id}
+
+    def _start_session_processing(self, event, session_key, *, interrupt_event=None):
+        self.captured_session_key = session_key
+        return True
 
 
 def test_topic_profile_resolver_matches_exact_topic_and_home(tmp_path):
@@ -628,6 +652,294 @@ def test_telegram_synthetic_message_event_sets_profile_on_event_and_source(tmp_p
     assert event.agent_hermes_home == str(profile_home)
     assert event.source.agent_profile == "cybrel-test"
     assert event.source.agent_hermes_home == str(profile_home)
+
+
+@pytest.mark.asyncio
+async def test_base_handle_message_hydrates_event_profile_before_session_key(tmp_path):
+    adapter = _KeyCapturingAdapter()
+    adapter.set_message_handler(AsyncMock(return_value=None))
+    event = MessageEvent(
+        text="hi",
+        message_type=MessageType.TEXT,
+        source=_source(thread_id="10", agent_profile=None, agent_hermes_home=None),
+        agent_profile="atlas",
+        agent_hermes_home=str(tmp_path / "atlas"),
+    )
+
+    await adapter.handle_message(event)
+
+    assert adapter.captured_session_key == "agent:atlas:telegram:group:-1001:10"
+    assert event.source.agent_profile == "atlas"
+    assert event.source.agent_hermes_home == str(tmp_path / "atlas")
+
+
+@pytest.mark.asyncio
+async def test_runner_fallback_hydrates_topic_profile_before_quick_key(monkeypatch, tmp_path):
+    from gateway.run import GatewayRunner
+
+    profiles_root = tmp_path / "profiles"
+    profile_home = profiles_root / "atlas"
+    profile_home.mkdir(parents=True)
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={
+                    "topic_profiles_safe_root": str(profiles_root),
+                    "topic_profiles": [
+                        {
+                            "match": {"chat_id": "-1001", "thread_id": "10"},
+                            "profile": "atlas",
+                            "profile_home": str(profile_home),
+                        }
+                    ],
+                }
+            )
+        }
+    )
+    captured = {}
+
+    async def fake_inner(event, source, quick_key, run_generation):
+        captured["quick_key"] = quick_key
+        captured["source"] = source
+        return "ok"
+
+    with hermes_home_context(tmp_path / "gateway"):
+        runner = _make_runner(config)
+        runner._is_user_authorized = lambda _source: True
+        monkeypatch.setattr(runner, "_handle_message_with_agent", fake_inner)
+        event = MessageEvent(
+            text="hi",
+            message_type=MessageType.TEXT,
+            source=_source(thread_id="10", agent_profile=None, agent_hermes_home=None),
+        )
+        response = await runner._handle_message(event)
+
+    assert response == "ok"
+    assert captured["quick_key"] == "agent:atlas:telegram:group:-1001:10"
+    assert captured["source"].agent_profile == "atlas"
+    assert captured["source"].agent_hermes_home == str(profile_home)
+
+
+@pytest.mark.asyncio
+async def test_runner_fallback_no_topic_profile_match_stays_main(monkeypatch, tmp_path):
+    from gateway.run import GatewayRunner
+
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={
+                    "topic_profiles": [
+                        {"match": {"chat_id": "-1001", "thread_id": "10"}, "profile": "atlas"}
+                    ],
+                }
+            )
+        }
+    )
+    captured = {}
+
+    async def fake_inner(event, source, quick_key, run_generation):
+        captured["quick_key"] = quick_key
+        captured["source"] = source
+        return "ok"
+
+    with hermes_home_context(tmp_path / "gateway"):
+        runner = _make_runner(config)
+        runner._is_user_authorized = lambda _source: True
+        monkeypatch.setattr(runner, "_handle_message_with_agent", fake_inner)
+        event = MessageEvent(
+            text="hi",
+            message_type=MessageType.TEXT,
+            source=_source(thread_id="11", agent_profile=None, agent_hermes_home=None),
+        )
+        response = await runner._handle_message(event)
+
+    assert response == "ok"
+    assert captured["quick_key"] == "agent:main:telegram:group:-1001:11"
+    assert captured["source"].agent_profile is None
+
+
+def test_runner_fallback_normalizes_forum_general_topic_from_raw_message(tmp_path):
+    from gateway.run import GatewayRunner
+
+    profiles_root = tmp_path / "profiles"
+    profile_home = profiles_root / "atlas"
+    profile_home.mkdir(parents=True)
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={
+                    "topic_profiles_safe_root": str(profiles_root),
+                    "topic_profiles": [
+                        {
+                            "match": {"chat_id": "-1001", "thread_id": "1"},
+                            "profile": "atlas",
+                            "profile_home": str(profile_home),
+                        }
+                    ],
+                }
+            )
+        }
+    )
+    event = MessageEvent(
+        text="general",
+        message_type=MessageType.TEXT,
+        source=_source(thread_id=None, agent_profile=None, agent_hermes_home=None),
+        raw_message=SimpleNamespace(
+            message_thread_id=None,
+            chat=SimpleNamespace(is_forum=True),
+        ),
+    )
+
+    runner._hydrate_topic_profile_for_event(event)
+
+    assert event.source.thread_id == "1"
+    assert event.source.agent_profile == "atlas"
+    assert event.source.agent_hermes_home == str(profile_home)
+
+
+def test_telegram_batch_keys_are_profile_aware_from_event(tmp_path):
+    pytest.importorskip("telegram")
+    from gateway.platforms.telegram import TelegramAdapter
+
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="test-token", extra={}))
+    event = MessageEvent(
+        text="hi",
+        message_type=MessageType.TEXT,
+        source=_source(thread_id="10", agent_profile=None),
+        agent_profile="atlas",
+    )
+    msg = SimpleNamespace(media_group_id=None)
+
+    assert adapter._text_batch_key(event) == "agent:atlas:telegram:group:-1001:10"
+    assert adapter._photo_batch_key(event, msg) == "agent:atlas:telegram:group:-1001:10:photo-burst"
+    assert adapter._media_group_batch_key(event, "album-1") == (
+        "agent:atlas:telegram:group:-1001:10:album:album-1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_adapter_resolver_hydrates_profile_before_adapter_session_key(tmp_path):
+    profiles_root = tmp_path / "profiles"
+    profile_home = profiles_root / "atlas"
+    profile_home.mkdir(parents=True)
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                extra={
+                    "topic_profiles_safe_root": str(profiles_root),
+                    "topic_profiles": [
+                        {
+                            "match": {"chat_id": "-1001", "thread_id": "10"},
+                            "profile": "atlas",
+                            "profile_home": str(profile_home),
+                        }
+                    ],
+                }
+            )
+        }
+    )
+    with hermes_home_context(tmp_path / "gateway"):
+        runner = _make_runner(config)
+    adapter = _KeyCapturingAdapter(PlatformConfig(enabled=True, token="test-token", extra={}))
+    adapter.set_message_handler(AsyncMock(return_value=None))
+    adapter.set_topic_profile_route_resolver(runner._hydrate_topic_profile_for_event)
+    event = MessageEvent(
+        text="hi",
+        message_type=MessageType.TEXT,
+        source=_source(thread_id="10", agent_profile=None, agent_hermes_home=None),
+    )
+
+    await adapter.handle_message(event)
+
+    assert adapter.captured_session_key == "agent:atlas:telegram:group:-1001:10"
+    assert event.source.agent_profile == "atlas"
+    assert event.source.agent_hermes_home == str(profile_home)
+
+
+@pytest.mark.asyncio
+async def test_real_telegram_adapter_handle_message_routes_full_turn_to_profile(
+    monkeypatch,
+    tmp_path,
+):
+    pytest.importorskip("telegram")
+    from telegram.constants import ChatType
+    from gateway import run as gateway_run
+    from gateway.platforms.telegram import TelegramAdapter
+
+    gateway_home = tmp_path / "gateway"
+    profiles_root = tmp_path / "profiles"
+    profile_home = profiles_root / "atlas"
+    gateway_home.mkdir()
+    profile_home.mkdir(parents=True)
+    (gateway_home / "SOUL.md").write_text("Gateway SOUL", encoding="utf-8")
+    (profile_home / "SOUL.md").write_text("Atlas SOUL", encoding="utf-8")
+    _write_profile_config(
+        profile_home,
+        prompt="Atlas prompt",
+        model="openrouter/atlas-model",
+        toolsets=["web"],
+    )
+    route_extra = {
+        "topic_profiles_safe_root": str(profiles_root),
+        "topic_profiles": [
+            {
+                "match": {"chat_id": "-1001", "thread_id": "10"},
+                "profile": "atlas",
+                "profile_home": str(profile_home),
+            }
+        ],
+    }
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(extra=route_extra)
+        }
+    )
+    _install_fake_agent(monkeypatch)
+    monkeypatch.delenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", raising=False)
+    monkeypatch.delenv("HERMES_PREFILL_MESSAGES_FILE", raising=False)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", _provider_runtime)
+    monkeypatch.setattr(gateway_run, "load_dotenv", lambda *args, **kwargs: None)
+
+    with hermes_home_context(gateway_home):
+        runner = _make_runner(config)
+        runner._is_user_authorized = lambda _source: True
+        adapter = TelegramAdapter(
+            PlatformConfig(enabled=True, token="test-token", extra=route_extra)
+        )
+        adapter.set_message_handler(runner._handle_message)
+        adapter.set_topic_profile_route_resolver(runner._hydrate_topic_profile_for_event)
+        adapter._send_with_retry = AsyncMock(return_value=SendResult(success=True, message_id="99"))
+        adapter.send_typing = AsyncMock()
+        adapter.stop_typing = AsyncMock()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+
+        message = SimpleNamespace(
+            chat=SimpleNamespace(
+                id=-1001,
+                type=ChatType.SUPERGROUP,
+                is_forum=True,
+                title="Sandbox Forum",
+            ),
+            from_user=SimpleNamespace(id=42, full_name="Ayo Test"),
+            message_thread_id=10,
+            text="hello",
+            message_id=7,
+            reply_to_message=None,
+            date=datetime(2026, 5, 1),
+        )
+        event = adapter._build_message_event(message, msg_type=MessageType.TEXT)
+
+        await adapter.handle_message(event)
+        await asyncio.gather(*list(adapter._background_tasks))
+
+    captured = _CapturingAgent.last_init
+    assert captured is not None
+    assert captured["gateway_session_key"] == "agent:atlas:telegram:group:-1001:10"
+    assert captured["hermes_home_at_init"] == str(profile_home)
+    assert captured["soul"] == "Atlas SOUL"
+    assert captured["model"] == "openrouter/atlas-model"
+    assert "web" in set(captured["enabled_toolsets"])
 
 
 async def _run_captured_agent(monkeypatch, runner, source, hermes_home, *, context_prompt="", channel_prompt=None):

@@ -580,6 +580,7 @@ from gateway.platforms.base import (
     _reply_anchor_for_event,
     _thread_metadata_for_source as _base_thread_metadata_for_source,
     merge_pending_message_event,
+    resolve_topic_profile,
 )
 from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
@@ -1558,6 +1559,64 @@ class GatewayRunner:
                 key[len(prefix):] for key, mode in self._voice_mode.items()
                 if mode in ("voice_only", "all") and key.startswith(prefix)
             )
+
+    def _hydrate_topic_profile_for_event(self, event: MessageEvent) -> None:
+        """Hydrate routed Telegram topic profile data before session-key use."""
+        source = getattr(event, "source", None)
+        if source is None:
+            return
+
+        BasePlatformAdapter._copy_event_profile_to_source(event)
+        if getattr(source, "agent_profile", None):
+            return
+        if source.platform != Platform.TELEGRAM:
+            return
+
+        config = getattr(self, "config", None)
+        try:
+            platform_cfg = config.platforms.get(Platform.TELEGRAM) if config else None
+        except Exception:
+            platform_cfg = None
+        if not platform_cfg:
+            return
+
+        extra = getattr(platform_cfg, "extra", None) or {}
+        if not isinstance(extra, dict) or not extra.get("topic_profiles"):
+            return
+
+        chat_id = str(getattr(source, "chat_id", "") or "").strip()
+        if not chat_id:
+            return
+
+        thread_id = getattr(source, "thread_id", None)
+        thread_id_s = str(thread_id).strip() if thread_id is not None else None
+        if not thread_id_s:
+            raw_message = getattr(event, "raw_message", None)
+            raw_thread_id = getattr(raw_message, "message_thread_id", None)
+            if raw_thread_id is not None:
+                thread_id_s = str(raw_thread_id)
+            else:
+                raw_chat = getattr(raw_message, "chat", None)
+                if (
+                    getattr(source, "chat_type", None) == "group"
+                    and getattr(raw_chat, "is_forum", False)
+                ):
+                    thread_id_s = "1"
+            if thread_id_s:
+                source.thread_id = thread_id_s
+
+        route = resolve_topic_profile(extra, chat_id, thread_id_s)
+        if not route:
+            return
+
+        profile = route.get("profile")
+        home = route.get("profile_home")
+        if profile and not getattr(source, "agent_profile", None):
+            source.agent_profile = profile
+            event.agent_profile = getattr(event, "agent_profile", None) or profile
+        if home and not getattr(source, "agent_hermes_home", None):
+            source.agent_hermes_home = home
+            event.agent_hermes_home = getattr(event, "agent_hermes_home", None) or home
 
     async def _safe_adapter_disconnect(self, adapter, platform) -> None:
         """Call adapter.disconnect() defensively, swallowing any error.
@@ -3585,6 +3644,8 @@ class GatewayRunner:
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+            if hasattr(adapter, "set_topic_profile_route_resolver"):
+                adapter.set_topic_profile_route_resolver(self._hydrate_topic_profile_for_event)
             
             # Try to connect
             logger.info("Connecting to %s...", platform.value)
@@ -4507,6 +4568,8 @@ class GatewayRunner:
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
+                    if hasattr(adapter, "set_topic_profile_route_resolver"):
+                        adapter.set_topic_profile_route_resolver(self._hydrate_topic_profile_for_event)
 
                     success = await self._connect_adapter_with_timeout(adapter, platform)
                     if success:
@@ -5346,10 +5409,8 @@ class GatewayRunner:
         7. Return response
         """
         source = event.source
-        if getattr(event, "agent_profile", None) and not getattr(source, "agent_profile", None):
-            source.agent_profile = event.agent_profile
-        if getattr(event, "agent_hermes_home", None) and not getattr(source, "agent_hermes_home", None):
-            source.agent_hermes_home = event.agent_hermes_home
+        self._hydrate_topic_profile_for_event(event)
+        source = event.source
 
         # Internal events (e.g. background-process completion notifications)
         # are system-generated and must skip user authorization.
@@ -6573,10 +6634,8 @@ class GatewayRunner:
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _session_env_tokens = []
-        if getattr(event, "agent_profile", None) and not getattr(source, "agent_profile", None):
-            source.agent_profile = event.agent_profile
-        if getattr(event, "agent_hermes_home", None) and not getattr(source, "agent_hermes_home", None):
-            source.agent_hermes_home = event.agent_hermes_home
+        self._hydrate_topic_profile_for_event(event)
+        source = event.source
         try:
             _profile_home = self._profile_home_for_source(source)
         except TopicProfileRoutingError as exc:

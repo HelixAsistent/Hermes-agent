@@ -1442,6 +1442,7 @@ class BasePlatformAdapter(ABC):
         self._post_delivery_callbacks: Dict[str, Any] = {}
         self._expected_cancelled_tasks: set[asyncio.Task] = set()
         self._busy_session_handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]] = None
+        self._topic_profile_route_resolver: Optional[Callable[[MessageEvent], None]] = None
         # Auto-TTS on voice input: ``_auto_tts_default`` is the global default
         # (``voice.auto_tts`` in config.yaml, pushed by GatewayRunner on connect).
         # Per-chat overrides live in two sets populated from ``_voice_mode``:
@@ -1612,6 +1613,44 @@ class BasePlatformAdapter(ABC):
     def set_busy_session_handler(self, handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]]) -> None:
         """Set an optional handler for messages arriving during active sessions."""
         self._busy_session_handler = handler
+
+    def set_topic_profile_route_resolver(
+        self,
+        resolver: Optional[Callable[[MessageEvent], None]],
+    ) -> None:
+        """Set an optional resolver for adapter-early topic profile routing.
+
+        Adapters compute session keys before the gateway runner sees an event.
+        A runner-provided resolver lets those early keys include routed topic
+        profiles even when the platform adapter did not hydrate the source.
+        """
+        self._topic_profile_route_resolver = resolver
+
+    @staticmethod
+    def _copy_event_profile_to_source(event: MessageEvent) -> None:
+        source = getattr(event, "source", None)
+        if source is None:
+            return
+        if getattr(event, "agent_profile", None) and not getattr(source, "agent_profile", None):
+            source.agent_profile = event.agent_profile
+        if getattr(event, "agent_hermes_home", None) and not getattr(source, "agent_hermes_home", None):
+            source.agent_hermes_home = event.agent_hermes_home
+
+    def _hydrate_routed_event_source(self, event: MessageEvent) -> None:
+        """Ensure profile routing is present on ``event.source`` before keys.
+
+        The gateway runner also hydrates defensively, but adapter guards,
+        batching keys, and pending queues are all keyed before the runner gets
+        control. Keep this helper as the single adapter-side pre-key step.
+        """
+        source = getattr(event, "source", None)
+        if source is None:
+            return
+        self._copy_event_profile_to_source(event)
+        resolver = getattr(self, "_topic_profile_route_resolver", None)
+        if callable(resolver) and not getattr(source, "agent_profile", None):
+            resolver(event)
+            self._copy_event_profile_to_source(event)
     
     def set_session_store(self, session_store: Any) -> None:
         """
@@ -2825,6 +2864,7 @@ class BasePlatformAdapter(ABC):
             return
 
         coerce_plaintext_gateway_command(event)
+        self._hydrate_routed_event_source(event)
         
         session_key = build_session_key(
             event.source,
