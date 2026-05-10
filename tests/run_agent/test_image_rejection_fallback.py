@@ -194,6 +194,7 @@ class TestImageRejectionPhraseIsolation:
         "does not support multimodal",
         "does not support vision",
         "model does not support image",
+        "no endpoints found that support image",
     )
 
     def _matches(self, body: str) -> bool:
@@ -238,6 +239,7 @@ class TestImageRejectionPhraseIsolation:
             "This model does not support images",
             "vision is not supported on this endpoint",
             "model does not support image input",
+            "No endpoints found that support image input",
         ]
         for body in bodies:
             assert self._matches(body) is True, f"false negative on: {body}"

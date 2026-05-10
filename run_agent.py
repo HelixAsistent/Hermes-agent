@@ -13108,6 +13108,7 @@ class AIAgent:
                         "does not support multimodal",
                         "does not support vision",
                         "model does not support image",
+                        "no endpoints found that support image",
                     )
                     _err_lower = _err_body.lower()
                     _looks_like_image_rejection = any(
