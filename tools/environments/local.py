@@ -69,7 +69,12 @@ def _resolve_safe_cwd(cwd: str) -> str:
     (issue #17558).  Without this guard, ``subprocess.Popen(..., cwd=...)``
     raises ``FileNotFoundError`` before bash starts, wedging every subsequent
     terminal call until the gateway restarts.
+
+    The input is first normalized through :func:`_msys_to_windows_path` so a
+    Git Bash style ``/c/Users/...`` cwd is checked against the real Windows
+    filesystem rather than being misreported as missing (#23846).
     """
+    cwd = _msys_to_windows_path(cwd)
     if cwd and os.path.isdir(cwd):
         return cwd
     parent = os.path.dirname(cwd) if cwd else ""
@@ -479,6 +484,14 @@ class LocalEnvironment(BaseEnvironment):
         args = [bash, "-l", "-c", cmd_string] if login else [bash, "-c", cmd_string]
         run_env = _make_run_env(self.env)
 
+        # On Windows, ``self.cwd`` may be a Git Bash-style path (``/c/Users/…``)
+        # captured from ``pwd`` inside the user's shell.  Normalize it to a
+        # native Windows path *before* the existence check below so
+        # ``os.path.isdir`` agrees with reality — otherwise every terminal
+        # command would emit a bogus "cwd missing on disk" warning on Git
+        # Bash hosts (#23846).  No-op on non-Windows hosts.
+        self.cwd = _msys_to_windows_path(self.cwd)
+
         # Recover when the cwd has been deleted out from under us — usually by
         # a previous tool call that ran ``rm -rf`` on its own working dir
         # (issue #17558).  Popen would otherwise raise FileNotFoundError on
@@ -494,11 +507,11 @@ class LocalEnvironment(BaseEnvironment):
             )
             self.cwd = safe_cwd
 
-        # On Windows, self.cwd may be a Git Bash-style path (/c/Users/...)
-        # from pwd output. subprocess.Popen needs a native Windows path.
-        _popen_cwd = self.cwd
-        if _IS_WINDOWS and _popen_cwd and re.match(r'^/[a-zA-Z]/', _popen_cwd):
-            _popen_cwd = _popen_cwd[1].upper() + ':' + _popen_cwd[2:].replace('/', '\\')
+        # ``self.cwd`` is already in native form by the time we reach here
+        # (the MSYS normalization above runs unconditionally on Windows), so
+        # this helper call is idempotent.  Kept as defense-in-depth in case a
+        # future caller bypasses the normalization above.
+        _popen_cwd = _msys_to_windows_path(self.cwd)
 
         proc = subprocess.Popen(
             args,
