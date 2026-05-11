@@ -153,7 +153,14 @@ class TestHandleVisionAnalyzeFastPath:
         img = tmp_path / "x.png"
         img.write_bytes(_TINY_PNG)
 
-        # Set runtime override so the handler thinks we're on opus@openrouter
+        # Set runtime override so the handler thinks we're on opus@openrouter.
+        # Force the image-router decision too: this test verifies
+        # _handle_vision_analyze's dispatch into the native envelope path, not
+        # the external model-capability registry or CI's provider credentials.
+        monkeypatch.setattr(
+            "agent.image_routing.decide_image_input_mode",
+            lambda provider, model, cfg: "native",
+        )
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
         set_runtime_main("openrouter", "anthropic/claude-opus-4.6")
         try:
