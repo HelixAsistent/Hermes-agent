@@ -258,8 +258,17 @@ TOOL_CATEGORIES = {
                 "override_env_vars": ["FIRECRAWL_API_KEY", "FIRECRAWL_API_URL"],
             },
             {
-                "name": "Firecrawl Cloud",
+                "name": "Perplexity",
                 "badge": "★ recommended",
+                "tag": "Perplexity Search API — ranked web results, no LLM in the loop",
+                "web_backend": "perplexity",
+                "env_vars": [
+                    {"key": "PERPLEXITY_API_KEY", "prompt": "Perplexity API key", "url": "https://www.perplexity.ai/account/api/keys"},
+                ],
+            },
+            {
+                "name": "Firecrawl Cloud",
+                "badge": "paid",
                 "tag": "Full-featured search, extract, and crawl",
                 "web_backend": "firecrawl",
                 "env_vars": [
