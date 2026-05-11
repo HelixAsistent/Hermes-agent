@@ -613,10 +613,16 @@ class LocalEnvironment(BaseEnvironment):
         ``pwd -P`` on a deleted cwd can leave a stale value in the marker
         file, and propagating it would re-wedge the next ``Popen``.  The
         ``_run_bash`` recovery path will resolve a safe fallback if needed.
+
+        On Git Bash hosts, ``pwd -P`` returns MSYS-form paths
+        (``/c/Users/...``); normalize to the native form before the
+        :func:`os.path.isdir` check so a successful ``cd`` inside bash is
+        actually tracked instead of being silently rejected (#23846).
         """
         try:
             with open(self._cwd_file, encoding="utf-8") as f:
                 cwd_path = f.read().strip()
+            cwd_path = _msys_to_windows_path(cwd_path)
             if cwd_path and os.path.isdir(cwd_path):
                 self.cwd = cwd_path
         except (OSError, FileNotFoundError):
