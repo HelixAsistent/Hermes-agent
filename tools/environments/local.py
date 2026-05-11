@@ -18,6 +18,46 @@ _IS_WINDOWS = platform.system() == "Windows"
 logger = logging.getLogger(__name__)
 
 
+# Matches the leading `/c/`, `/d/`, … prefix that MSYS2 / Git Bash exposes
+# for Windows drive letters.  Compiled at import time because every terminal
+# invocation on Windows runs this check on its cwd.
+_MSYS_DRIVE_RE = re.compile(r"^/([a-zA-Z])/(.*)", re.DOTALL)
+
+
+def _msys_to_windows_path(path: str) -> str:
+    """Convert an MSYS2 / Git Bash-style path to a native Windows path.
+
+    Git Bash, MSYS2, and Cygwin-without-prefix expose drives as ``/c/Users/…``
+    instead of ``C:\\Users\\…``.  Python's :func:`os.path.isdir` — and the
+    ``cwd=`` keyword of :class:`subprocess.Popen` — do not understand the MSYS
+    form and treat it as a missing path.  This drives the symptom in #23846:
+    every terminal call inside a Git Bash-hosted Hermes session prints
+    ``LocalEnvironment cwd '/c/Users/user' is missing on disk`` even though the
+    directory exists and the command succeeds.
+
+    Examples (on a Windows host)::
+
+        /c/Users/user        -> C:\\Users\\user
+        /D/Projects/x        -> D:\\Projects\\x
+        /c/                  -> C:\\
+        /etc/foo             -> /etc/foo            (no drive prefix)
+        C:\\Users\\user       -> C:\\Users\\user      (already native)
+        ""                   -> ""
+
+    On non-Windows hosts this is intentionally a no-op — ``/c/...`` is a
+    perfectly legitimate POSIX filesystem path on Linux/macOS and must not
+    be rewritten.  ``_IS_WINDOWS`` is evaluated at import time so the cost
+    of this guard is a single attribute lookup on the hot path.
+    """
+    if not _IS_WINDOWS or not path:
+        return path
+    m = _MSYS_DRIVE_RE.match(path)
+    if not m:
+        return path
+    drive, rest = m.group(1).upper(), m.group(2)
+    return f"{drive}:\\" + rest.replace("/", "\\")
+
+
 def _resolve_safe_cwd(cwd: str) -> str:
     """Return ``cwd`` if it exists as a directory, else the nearest existing
     ancestor.  Falls back to ``tempfile.gettempdir()`` only if walking up the
