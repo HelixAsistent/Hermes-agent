@@ -299,7 +299,6 @@ class TestBuiltinDiscovery:
             "tools.computer_use_tool",
             "tools.cronjob_tools",
             "tools.delegate_tool",
-            "tools.discord_button_tool",
             "tools.discord_reaction_tool",
             "tools.discord_tool",
             "tools.feishu_doc_tool",
