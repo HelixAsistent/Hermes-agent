@@ -1,0 +1,27 @@
+{
+  "timestamp": "2026-05-01T06:00:00Z",
+  "source": "Breaking News Service",
+  "articles": [
+    {
+      "id": 1,
+      "title": "Major Earthquake Strikes Pacific Region",
+      "content": "A magnitude 7.8 earthquake has struck the Pacific region, causing significant damage and prompting tsunami warnings for coastal areas.",
+      "urgency": "CRITICAL",
+      "timestamp": "2026-05-01T05:45:00Z"
+    },
+    {
+      "id": 2,
+      "title": "Stock Markets Experience Historic Drop",
+      "content": "Global stock markets are experiencing significant losses amid economic uncertainty, with major indices down over 5%.",
+      "urgency": "HIGH",
+      "timestamp": "2026-05-01T05:30:00Z"
+    },
+    {
+      "id": 3,
+      "title": "New Technology Breakthrough Announced",
+      "content": "Scientists have announced a breakthrough in renewable energy technology that could revolutionize the industry.",
+      "urgency": "MEDIUM",
+      "timestamp": "2026-05-01T05:15:00Z"
+    }
+  ]
+}
