@@ -169,6 +169,8 @@ class TestEphemeralMaxOutputTokens:
         agent.reasoning_config = None
         agent._is_anthropic_oauth = False
         agent._ephemeral_max_output_tokens = None
+        agent._use_long_lived_prefix_cache = False
+        agent._send_token_efficient_tool_use = False
 
         compressor = MagicMock()
         compressor.context_length = 200_000
