@@ -107,7 +107,7 @@ def _load_env() -> None:
         )
 
 
-def main() -> None:
+def main(*, skills: str | list[str] | None = None) -> None:
     """Entry point: load env, configure logging, run the ACP agent."""
     _setup_logging()
     _load_env()
@@ -134,7 +134,7 @@ def main() -> None:
     except Exception:
         logger.debug("MCP tool discovery failed at ACP startup", exc_info=True)
 
-    agent = HermesACPAgent()
+    agent = HermesACPAgent(skills=skills)
     try:
         asyncio.run(acp.run_agent(agent, use_unstable_protocol=True))
     except KeyboardInterrupt:
