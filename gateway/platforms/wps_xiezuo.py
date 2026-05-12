@@ -185,8 +185,12 @@ class AppTokenStore:
                         },
                     ) as resp:
                         body = await resp.json()
-                        if resp.status == 200 and body.get("access_token"):
-                            return body["access_token"], body.get("expires_in", 7200)
+                        if resp.status == 200:
+                            token_body = body.get("data") if isinstance(body.get("data"), dict) else body
+                            access_token = token_body.get("access_token")
+                            if access_token:
+                                expires_in = token_body.get("expires_in", body.get("expires_in", 7200))
+                                return access_token, expires_in
                 except Exception as exc:
                     last_exc = exc
                     continue
@@ -630,11 +634,14 @@ class WpsXiezuoAdapter(BasePlatformAdapter):
         nonce = data.get("nonce", "")
         if nonce:
             ack = {"type": "ack", "nonce": nonce, "code": 200}
-            if self._ws_client and not self._ws_is_websockets_lib:
-                await self._ws_client.send_json(ack)
-            else:
-                await self._send_ws(json.dumps(ack))
-            logger.info("WPS Xiezuo: ACK sent nonce=%s", nonce)
+            try:
+                if self._ws_client and not self._ws_is_websockets_lib:
+                    await self._ws_client.send_json(ack)
+                else:
+                    await self._send_ws(json.dumps(ack))
+                logger.info("WPS Xiezuo: ACK sent nonce=%s", nonce)
+            except Exception as exc:
+                logger.warning("WPS Xiezuo: ACK send failed nonce=%s err=%s", nonce, exc)
 
         # Now process the event (can take seconds for agent response)
         await self._handle_inbound_event(data)

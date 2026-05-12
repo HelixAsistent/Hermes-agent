@@ -1902,12 +1902,15 @@ async def _send_yuanbao(chat_id, message, media_files=None):
 async def _send_wps_xiezuo(pconfig, chat_id, message):
     """Send via WPS Xiezuo using the adapter's send pipeline."""
     try:
-        from gateway.platforms.wps_xiezuo import WpsXiezuoAdapter
+        from gateway.platforms.wps_xiezuo import WpsXiezuoAdapter, WpsClient, AppTokenStore
     except ImportError:
         return _error("WPS Xiezuo adapter module not available.")
 
     try:
         adapter = WpsXiezuoAdapter(pconfig)
+        adapter._token_store = AppTokenStore(adapter._base_url, adapter._app_id, adapter._app_secret)
+        adapter._wps_client = WpsClient(adapter._base_url, adapter._token_store)
+        adapter._connected = True
         result = await adapter.send(chat_id, message)
         if not result.success:
             return _error(f"WPS Xiezuo send failed: {result.error}")

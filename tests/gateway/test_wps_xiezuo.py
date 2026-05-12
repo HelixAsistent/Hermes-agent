@@ -114,6 +114,46 @@ class TestAppTokenStore(unittest.TestCase):
 
         asyncio.get_event_loop().run_until_complete(_run())
 
+    def test_fetch_token_accepts_nested_data_response(self):
+        from gateway.platforms.wps_xiezuo import AppTokenStore
+
+        class FakeResponse:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def json(self):
+                return {
+                    "code": 0,
+                    "data": {
+                        "access_token": "tok_nested",
+                        "expires_in": 3600,
+                    },
+                }
+
+        class FakeSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def post(self, *args, **kwargs):
+                return FakeResponse()
+
+        async def _run():
+            store = AppTokenStore("https://example.com", "id", "secret")
+            with patch("aiohttp.ClientSession", return_value=FakeSession()):
+                token, ttl = await store._fetch_token()
+            self.assertEqual(token, "tok_nested")
+            self.assertEqual(ttl, 3600)
+
+        asyncio.get_event_loop().run_until_complete(_run())
+
     def test_invalidate(self):
         from gateway.platforms.wps_xiezuo import AppTokenStore
 
@@ -341,6 +381,31 @@ class TestWpsXiezuoSend(unittest.TestCase):
             self.assertEqual(body["content"]["text"]["type"], "markdown")
 
         asyncio.get_event_loop().run_until_complete(_run())
+
+    def test_send_message_tool_initializes_wps_client_for_direct_send(self):
+        from gateway.config import PlatformConfig
+        from tools.send_message_tool import _send_wps_xiezuo
+
+        config = PlatformConfig(enabled=True)
+        config.extra.update({
+            "app_id": "wp_test",
+            "app_secret": "sec",
+            "base_url": "https://example.com",
+        })
+        mock_client = MagicMock()
+        mock_client.request = AsyncMock(return_value={"code": 0, "data": {"message_id": "msg_tool"}})
+
+        async def _run():
+            with patch("gateway.platforms.wps_xiezuo.WpsClient", return_value=mock_client), \
+                 patch("gateway.platforms.wps_xiezuo.AppTokenStore") as mock_store:
+                mock_store.return_value.get_token = AsyncMock(return_value="tok")
+                result = await _send_wps_xiezuo(config, "chat:123", "**hello**")
+            self.assertTrue(result["success"])
+            self.assertEqual(result["platform"], "wps-xiezuo")
+            self.assertEqual(result["message_id"], "msg_tool")
+            mock_client.request.assert_called_once()
+
+        asyncio.get_event_loop().run_until_complete(_run())
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -397,6 +462,28 @@ class TestWpsXiezuoWsHandling(unittest.TestCase):
             self.assertEqual(ack_msg["nonce"], "ack_nonce_1")
             # Verify inbound event was also called
             adapter._handle_inbound_event.assert_called_once()
+
+    def test_ack_failure_does_not_skip_event_processing(self):
+        from gateway.config import Platform, PlatformConfig
+        from gateway.platforms.wps_xiezuo import WpsXiezuoAdapter
+
+        config = PlatformConfig(enabled=True)
+        adapter = WpsXiezuoAdapter(config)
+        adapter._ws_client = MagicMock()
+        adapter._ws_client.send_json = AsyncMock(side_effect=RuntimeError("closed"))
+        adapter._ws_is_websockets_lib = False
+        adapter._handle_inbound_event = AsyncMock()
+
+        async def _run():
+            await adapter._handle_ws_data({
+                "topic": "kso.app_chat.message",
+                "operation": "create",
+                "nonce": "ack_fail_1",
+                "data": {},
+            })
+            adapter._handle_inbound_event.assert_called_once()
+
+        asyncio.get_event_loop().run_until_complete(_run())
 
     def test_ack_sent_before_event_processing(self):
         """ACK must be sent BEFORE awaiting event processing (WPS server
