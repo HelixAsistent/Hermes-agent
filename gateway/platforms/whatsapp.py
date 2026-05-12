@@ -937,37 +937,75 @@ class WhatsAppAdapter(BasePlatformAdapter):
         description: str = "dangerous command",
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        """Send a WhatsApp approval prompt with native buttons when available."""
+        """Send a WhatsApp approval prompt as a poll, with text fallback."""
         cmd_preview = command[:1200] + "..." if len(command) > 1200 else command
         approval_id = None
         if isinstance(metadata, dict):
             approval_id = metadata.get("approval_id")
-        approval_suffix = f":{approval_id}" if approval_id else ""
         approve_once_text = f"`/approve {approval_id}`" if approval_id else "`/approve`"
         deny_text = f"`/deny {approval_id}`" if approval_id else "`/deny`"
-        text = (
+        question = (
             "*Dangerous command requires approval:*\n"
             f"```\n{cmd_preview}\n```\n"
-            f"Reason: {description}\n\n"
-            f"Choose an option below, or reply {approve_once_text} / {deny_text} if buttons "
-            "are not available in your WhatsApp client."
+            f"Reason: {description}"
         )
+        fallback_text = (
+            f"{question}\n\n"
+            f"Reply {approve_once_text} to execute once, "
+            f"`/approve {approval_id} session` to approve for this session, "
+            f"`/approve {approval_id} always` to approve permanently, or "
+            f"{deny_text} to cancel."
+            if approval_id
+            else (
+                f"{question}\n\n"
+                "Reply `/approve` to execute once, `/approve session` to approve "
+                "for this session, `/approve always` to approve permanently, or "
+                "`/deny` to cancel."
+            )
+        )
+        approval_actions = {
+            "Approve once": f"/approve {approval_id}" if approval_id else "/approve",
+            "Approve session": (
+                f"/approve {approval_id} session" if approval_id else "/approve session"
+            ),
+            "Approve always": (
+                f"/approve {approval_id} always" if approval_id else "/approve always"
+            ),
+            "Deny": f"/deny {approval_id}" if approval_id else "/deny",
+        }
         payload = {
             "chatId": chat_id,
-            "text": text,
-            "footer": "Hermes Agent approval",
-            "buttons": [
-                {"id": f"hermes_approve_once{approval_suffix}", "text": "Approve once"},
-                {"id": f"hermes_approve_session{approval_suffix}", "text": "Approve session"},
-                {"id": f"hermes_approve_always{approval_suffix}", "text": "Approve always"},
-                {"id": f"hermes_deny{approval_suffix}", "text": "Deny"},
-            ],
+            "question": question,
+            "options": list(approval_actions.keys()),
+            "selectableCount": 1,
+            "approvalActions": approval_actions,
         }
         if metadata:
             payload["metadata"] = metadata
         if session_key:
             payload["sessionKey"] = session_key
-        return await self._post_bridge_json("/send-buttons", payload, timeout_seconds=30)
+        poll_result = await self._post_bridge_json("/send-poll", payload, timeout_seconds=30)
+        if poll_result.success:
+            return poll_result
+
+        fallback_result = await self._post_bridge_json(
+            "/send",
+            {"chatId": chat_id, "message": fallback_text},
+            timeout_seconds=30,
+        )
+        if fallback_result.success:
+            return fallback_result
+        return SendResult(
+            success=False,
+            error=(
+                f"Poll approval failed: {poll_result.error}; "
+                f"text fallback failed: {fallback_result.error}"
+            ),
+            raw_response={
+                "poll": poll_result.raw_response,
+                "fallback": fallback_result.raw_response,
+            },
+        )
 
     async def send_poll(
         self,

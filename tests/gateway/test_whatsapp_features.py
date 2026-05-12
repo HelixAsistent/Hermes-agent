@@ -115,7 +115,7 @@ class TestWhatsAppExecApproval:
         assert getattr(WhatsAppAdapter, "send_exec_approval", None) is not None
 
     @pytest.mark.asyncio
-    async def test_sends_button_approval_prompt(self):
+    async def test_sends_poll_approval_prompt(self):
         adapter = _make_adapter()
         resp = _json_response(data={"success": True, "messageId": "wa-msg-1"})
         adapter._http_session.post = MagicMock(return_value=_AsyncCM(resp))
@@ -132,22 +132,31 @@ class TestWhatsAppExecApproval:
 
         url = adapter._http_session.post.call_args.args[0]
         payload = adapter._http_session.post.call_args.kwargs["json"]
-        assert url.endswith("/send-buttons")
+        assert url.endswith("/send-poll")
         assert payload["chatId"] == "15551234567@s.whatsapp.net"
-        assert "rm -rf /important" in payload["text"]
-        assert "dangerous deletion" in payload["text"]
-        assert [button["id"] for button in payload["buttons"]] == [
-            "hermes_approve_once",
-            "hermes_approve_session",
-            "hermes_approve_always",
-            "hermes_deny",
+        assert "rm -rf /important" in payload["question"]
+        assert "dangerous deletion" in payload["question"]
+        assert payload["options"] == [
+            "Approve once",
+            "Approve session",
+            "Approve always",
+            "Deny",
         ]
+        assert payload["approvalActions"] == {
+            "Approve once": "/approve",
+            "Approve session": "/approve session",
+            "Approve always": "/approve always",
+            "Deny": "/deny",
+        }
 
     @pytest.mark.asyncio
-    async def test_bridge_error_returns_failure_for_gateway_fallback(self):
+    async def test_poll_error_falls_back_to_text_approval(self):
         adapter = _make_adapter()
-        resp = _json_response(status=501, text="buttons unsupported")
-        adapter._http_session.post = MagicMock(return_value=_AsyncCM(resp))
+        poll_resp = _json_response(status=501, text="polls unsupported")
+        text_resp = _json_response(data={"success": True, "messageId": "text-fallback"})
+        adapter._http_session.post = MagicMock(
+            side_effect=[_AsyncCM(poll_resp), _AsyncCM(text_resp)]
+        )
 
         result = await adapter.send_exec_approval(
             chat_id="chat",
@@ -155,11 +164,15 @@ class TestWhatsAppExecApproval:
             session_key="session",
         )
 
-        assert result.success is False
-        assert "buttons unsupported" in result.error
+        assert result.success is True
+        assert result.message_id == "text-fallback"
+        first_call, second_call = adapter._http_session.post.call_args_list
+        assert first_call.args[0].endswith("/send-poll")
+        assert second_call.args[0].endswith("/send")
+        assert "Reply `/approve`" in second_call.kwargs["json"]["message"]
 
     @pytest.mark.asyncio
-    async def test_approval_id_is_embedded_in_button_ids(self):
+    async def test_approval_id_is_embedded_in_poll_actions(self):
         adapter = _make_adapter()
         resp = _json_response(data={"success": True, "messageId": "wa-msg-2"})
         adapter._http_session.post = MagicMock(return_value=_AsyncCM(resp))
@@ -172,13 +185,13 @@ class TestWhatsAppExecApproval:
         )
 
         payload = adapter._http_session.post.call_args.kwargs["json"]
-        assert [button["id"] for button in payload["buttons"]] == [
-            "hermes_approve_once:abc123",
-            "hermes_approve_session:abc123",
-            "hermes_approve_always:abc123",
-            "hermes_deny:abc123",
-        ]
-        assert "/approve abc123" in payload["text"]
+        assert payload["options"] == ["Approve once", "Approve session", "Approve always", "Deny"]
+        assert payload["approvalActions"] == {
+            "Approve once": "/approve abc123",
+            "Approve session": "/approve abc123 session",
+            "Approve always": "/approve abc123 always",
+            "Deny": "/deny abc123",
+        }
 
     @pytest.mark.asyncio
     async def test_interactive_approve_session_routes_through_gateway_queue(self):

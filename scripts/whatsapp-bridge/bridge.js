@@ -244,6 +244,32 @@ function extractPollSelectedOptions(pollUpdateMessage) {
   return [];
 }
 
+function rememberPollApproval(sent, approvalActions) {
+  const messageId = sent?.key?.id;
+  if (!messageId || !approvalActions || typeof approvalActions !== 'object') return;
+  pollApprovalActions.set(messageId, approvalActions);
+  if (pollApprovalActions.size > MAX_POLL_APPROVALS) {
+    pollApprovalActions.delete(pollApprovalActions.keys().next().value);
+  }
+}
+
+function pollCreationMessageId(pollUpdateMessage) {
+  const key = pollUpdateMessage?.pollCreationMessageKey || pollUpdateMessage?.pollCreationKey || {};
+  return key.id || key.key?.id || '';
+}
+
+function resolvePollApprovalAction(pollUpdateMessage, selectedOptions) {
+  const pollId = pollCreationMessageId(pollUpdateMessage);
+  const actions = pollId ? pollApprovalActions.get(pollId) : null;
+  for (const option of selectedOptions || []) {
+    const key = String(option || '');
+    if (actions?.[key]) return actions[key];
+    const direct = approvalActionText(key);
+    if (direct) return direct;
+  }
+  return null;
+}
+
 mkdirSync(SESSION_DIR, { recursive: true });
 
 // Build LID → phone reverse map from session files (lid-mapping-{phone}.json)
@@ -279,6 +305,11 @@ const MAX_QUEUE_SIZE = 100;
 // Track recently sent message IDs to prevent echo-back loops with media
 const recentlySentIds = new Set();
 const MAX_RECENT_IDS = 50;
+
+// Track approval polls so a vote can become the same slash command text that
+// the gateway already authorizes and dispatches.
+const pollApprovalActions = new Map();
+const MAX_POLL_APPROVALS = 100;
 
 let sock = null;
 let connectionState = 'disconnected';
@@ -444,9 +475,10 @@ async function startSocket() {
         eventType = 'poll.created';
       } else if (pollUpdateMessage) {
         selectedOptions = extractPollSelectedOptions(pollUpdateMessage);
-        body = selectedOptions.length
+        const approvalAction = resolvePollApprovalAction(pollUpdateMessage, selectedOptions);
+        body = approvalAction || (selectedOptions.length
           ? `[poll vote] ${selectedOptions.join(', ')}`
-          : '[poll vote received]';
+          : '[poll vote received]');
         eventType = 'poll.vote';
       } else if (messageContent.conversation) {
         body = messageContent.conversation;
@@ -906,7 +938,7 @@ app.post('/send-poll', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, question, options, selectableCount } = req.body;
+  const { chatId, question, options, selectableCount, approvalActions } = req.body;
   if (!chatId || !question || !Array.isArray(options) || options.length < 2) {
     return res.status(400).json({ error: 'chatId, question, and at least two options are required' });
   }
@@ -920,6 +952,7 @@ app.post('/send-poll', async (req, res) => {
       },
     });
     trackSentMessageId(sent);
+    rememberPollApproval(sent, approvalActions);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -49,6 +49,8 @@ test('poll creation and poll update messages are represented in bridge events', 
     'pollUpdateMessage',
     'poll.vote',
     'selectedOptions',
+    'approvalActions',
+    'resolvePollApprovalAction',
   ]) {
     assertSourceContains(token);
   }
