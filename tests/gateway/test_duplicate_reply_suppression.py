@@ -26,6 +26,7 @@ from gateway.platforms.base import (
     ProcessingOutcome,
     SendResult,
 )
+from gateway.run import _streamed_final_delivery_confirmed
 from gateway.session import SessionSource, build_session_key
 
 
@@ -228,6 +229,17 @@ class TestOnlyFinalStreamDeliverySuppressesFinalSend:
                 response["already_sent"] = True
 
         assert response.get("already_sent") is True
+
+    def test_mismatched_streamed_final_does_not_suppress(self):
+        """A partial cancellation edit must not suppress the full final reply."""
+        sc = SimpleNamespace(
+            already_sent=True,
+            final_response_sent=True,
+            final_response_matches=lambda text: text == "partial",
+        )
+
+        assert _streamed_final_delivery_confirmed(sc, "partial") is True
+        assert _streamed_final_delivery_confirmed(sc, "partial plus final") is False
 
     def test_already_sent_not_set_on_failed_response(self):
         """Failed responses should never be suppressed — user needs to see

@@ -1111,6 +1111,8 @@ class TestCancelledConsumerSetsFlags:
         # The fix: final_response_sent should be True even though _DONE
         # was never processed, preventing a duplicate message.
         assert consumer.final_response_sent is True
+        assert consumer.final_response_matches("Hello world") is True
+        assert consumer.final_response_matches("Hello world complete") is False
 
     @pytest.mark.asyncio
     async def test_cancelled_without_any_sends_does_not_mark_final(self):
@@ -1780,4 +1782,3 @@ class TestUtf16OverflowDetection:
         # auto-attr mock. Verified indirectly by all the other tests in
         # this file passing — they all use MagicMock adapters.
         assert consumer is not None
-
