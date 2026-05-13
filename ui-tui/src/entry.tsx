@@ -11,7 +11,7 @@ import { formatBytes, type HeapDumpResult, performHeapDump } from './lib/memory.
 import { type MemorySnapshot, startMemoryMonitor } from './lib/memoryMonitor.js'
 import { resetTerminalModes } from './lib/terminalModes.js'
 
-if (!process.stdin.isTTY) {
+if (!process.stdin.isTTY && !process.env.HERMES_FORCE_TTY) {
   console.log('hermes-tui: no TTY')
   process.exit(0)
 }
