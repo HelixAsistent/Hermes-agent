@@ -608,6 +608,31 @@ telegram:
     assert config.platforms[Platform.TELEGRAM].extra["topic_profiles"][0]["profile"] == "cybrel-test"
 
 
+def test_config_yaml_warns_for_ui_platforms_topic_profiles(monkeypatch, tmp_path, caplog):
+    from gateway.config import load_gateway_config
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    (tmp_path / "config.yaml").write_text(
+        """
+ui:
+  platforms:
+    telegram:
+      topic_profiles:
+        - match:
+            chat_id: "-1001"
+            thread_id: 101
+          profile: cybrel-test
+""",
+        encoding="utf-8",
+    )
+
+    config = load_gateway_config()
+
+    assert Platform.TELEGRAM not in config.platforms
+    assert "Ignoring ui.platforms.telegram.topic_profiles" in caplog.text
+
+
 def test_telegram_synthetic_message_event_sets_profile_on_event_and_source(tmp_path):
     pytest.importorskip("telegram")
     from telegram.constants import ChatType
