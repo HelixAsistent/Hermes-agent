@@ -85,6 +85,16 @@ def _telegramize_command_mentions(text: str, platform: Any) -> str:
     return _TELEGRAM_COMMAND_MENTION_RE.sub(_replace, text)
 
 
+def _streamed_final_delivery_confirmed(stream_consumer: Any, final_text: str) -> bool:
+    """Return True when streaming confirmed this exact final response."""
+    if not stream_consumer or not getattr(stream_consumer, "final_response_sent", False):
+        return False
+    matcher = getattr(stream_consumer, "final_response_matches", None)
+    if callable(matcher):
+        return bool(matcher(final_text))
+    return True
+
+
 # Only auto-continue interrupted gateway turns while the interruption is fresh.
 # Stale tool-tail/resume markers can otherwise revive an unrelated old task
 # after a gateway restart when the user's next message starts new work.
@@ -16198,9 +16208,7 @@ class GatewayRunner:
         if isinstance(response, dict) and not response.get("failed"):
             _final = response.get("final_response") or ""
             _is_empty_sentinel = not _final or _final == "(empty)"
-            _streamed = bool(
-                _sc and getattr(_sc, "final_response_sent", False)
-            )
+            _streamed = _streamed_final_delivery_confirmed(_sc, _final)
             # response_previewed means the interim_assistant_callback already
             # sent the final text via the adapter (non-streaming path).
             _previewed = bool(response.get("response_previewed"))

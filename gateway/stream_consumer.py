@@ -150,6 +150,7 @@ class GatewayStreamConsumer:
         self._flood_strikes = 0         # Consecutive flood-control edit failures
         self._current_edit_interval = self.cfg.edit_interval  # Adaptive backoff
         self._final_response_sent = False
+        self._confirmed_final_response_text: Optional[str] = None
         # Cache adapter lifecycle capability: only platforms that need an
         # explicit finalize call (e.g. DingTalk AI Cards) force us to make
         # a redundant final edit.  Everyone else keeps the fast path.
@@ -186,6 +187,19 @@ class GatewayStreamConsumer:
     def final_response_sent(self) -> bool:
         """True when the stream consumer delivered the final assistant reply."""
         return self._final_response_sent
+
+    def _mark_final_response_sent(self, text: str) -> None:
+        """Record that ``text`` is the complete final reply shown to the user."""
+        self._final_response_sent = True
+        self._confirmed_final_response_text = self._clean_for_display(text)
+
+    def final_response_matches(self, text: str) -> bool:
+        """Return True only when the confirmed streamed final equals ``text``."""
+        if not self._final_response_sent:
+            return False
+        if self._confirmed_final_response_text is None:
+            return False
+        return self._confirmed_final_response_text == self._clean_for_display(text)
 
     def on_segment_break(self) -> None:
         """Finalize the current stream segment and start a fresh message."""
@@ -437,15 +451,18 @@ class GatewayStreamConsumer:
                         # helper the non-streaming path uses — to split with
                         # proper word/code-fence boundaries and chunk
                         # indicators like "(1/2)".
+                        final_text = self._accumulated
                         chunks = self.adapter.truncate_message(
-                            self._accumulated, _safe_limit, len_fn=_len_fn,
+                            final_text, _safe_limit, len_fn=_len_fn,
                         )
-                        chunks_delivered = False
+                        all_chunks_delivered = bool(chunks)
                         reply_to = self._message_id or self._initial_reply_to_id
                         for chunk in chunks:
                             new_id = await self._send_new_chunk(chunk, reply_to)
                             if new_id is not None and new_id != reply_to:
-                                chunks_delivered = True
+                                reply_to = new_id
+                            else:
+                                all_chunks_delivered = False
                         self._accumulated = ""
                         self._last_sent_text = ""
                         self._last_edit_time = time.monotonic()
@@ -454,7 +471,8 @@ class GatewayStreamConsumer:
                             # landed.  ``_already_sent`` may be True from prior
                             # tool-progress edits or fallback-mode promotion (#10748)
                             # — that doesn't mean the final answer reached the user.
-                            self._final_response_sent = chunks_delivered
+                            if all_chunks_delivered:
+                                self._mark_final_response_sent(final_text)
                             return
                         if got_segment_break:
                             self._message_id = None
@@ -520,16 +538,18 @@ class GatewayStreamConsumer:
                             # final accumulated content.  Skip the redundant
                             # final edit — but only for adapters that don't
                             # need an explicit finalize signal.
-                            self._final_response_sent = True
+                            self._mark_final_response_sent(self._accumulated)
                         elif self._message_id:
                             # Either the mid-stream edit didn't run (no
                             # visible update this tick) OR the adapter needs
                             # explicit finalize=True to close the stream.
-                            self._final_response_sent = await self._send_or_edit(
+                            if await self._send_or_edit(
                                 self._accumulated, finalize=True,
-                            )
+                            ):
+                                self._mark_final_response_sent(self._accumulated)
                         elif not self._already_sent:
-                            self._final_response_sent = await self._send_or_edit(self._accumulated)
+                            if await self._send_or_edit(self._accumulated):
+                                self._mark_final_response_sent(self._accumulated)
                     return
 
                 if commentary_text is not None:
@@ -588,7 +608,7 @@ class GatewayStreamConsumer:
             # fallback send even when only intermediate text (e.g.
             # "Let me search…") had been delivered, not the real answer.
             if _best_effort_ok and not self._final_response_sent:
-                self._final_response_sent = True
+                self._mark_final_response_sent(self._accumulated)
         except Exception as e:
             logger.error("Stream consumer error: %s", e)
 
@@ -726,7 +746,7 @@ class GatewayStreamConsumer:
                     except Exception:
                         pass
                 self._already_sent = True
-                self._final_response_sent = True
+                self._mark_final_response_sent(final_text)
                 return
 
         raw_limit = getattr(self.adapter, "MAX_MESSAGE_LENGTH", 4096)
@@ -767,7 +787,6 @@ class GatewayStreamConsumer:
                     # the base gateway final-send path so we don't resend the
                     # full response and create another duplicate.
                     self._already_sent = True
-                    self._final_response_sent = True
                     self._message_id = last_message_id
                     self._last_sent_text = last_successful_chunk
                     self._fallback_prefix = ""
@@ -804,7 +823,7 @@ class GatewayStreamConsumer:
 
         self._message_id = last_message_id
         self._already_sent = True
-        self._final_response_sent = True
+        self._mark_final_response_sent(final_text)
         self._last_sent_text = chunks[-1]
         self._fallback_prefix = ""
 
@@ -1049,7 +1068,7 @@ class GatewayStreamConsumer:
             self._message_created_ts = None
         self._already_sent = True
         self._last_sent_text = text
-        self._final_response_sent = True
+        self._mark_final_response_sent(text)
         return True
 
     async def _send_or_edit(self, text: str, *, finalize: bool = False) -> bool:
