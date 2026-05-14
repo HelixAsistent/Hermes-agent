@@ -955,6 +955,11 @@ class MessageEvent:
     # Per-channel ephemeral system prompt (e.g. Discord channel_prompts).
     # Applied at API call time and never persisted to transcript history.
     channel_prompt: Optional[str] = None
+
+    # Platform/topic specific execution hints. Telegram DM/group topics can
+    # attach this from config so the gateway can narrow tools or switch models
+    # for that topic without changing the global platform defaults.
+    topic_config: Optional[Dict[str, Any]] = None
     
     # Internal flag — set for synthetic events (e.g. background process
     # completion notifications) that must bypass user authorization checks.
