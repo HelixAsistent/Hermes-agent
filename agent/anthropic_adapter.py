@@ -618,7 +618,7 @@ def build_anthropic_client(
         if common_betas:
             kwargs["default_headers"] = {"anthropic-beta": ",".join(common_betas)}
 
-    return _anthropic_sdk.Anthropic(**kwargs)
+    return _anthropic_sdk.Anthropic(max_retries=0, **kwargs)
 
 
 def build_anthropic_bedrock_client(region: str):
@@ -651,6 +651,7 @@ def build_anthropic_bedrock_client(region: str):
     from httpx import Timeout
 
     return _anthropic_sdk.AnthropicBedrock(
+        max_retries=0,
         aws_region=region,
         timeout=Timeout(timeout=900.0, connect=10.0),
         default_headers={"anthropic-beta": ",".join([*_COMMON_BETAS, _CONTEXT_1M_BETA])},
