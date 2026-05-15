@@ -80,6 +80,53 @@ def test_workspace_kind_validation(kanban_home):
         kb.create_task(conn, title="bad ws", workspace_kind="cloud")
 
 
+class TestDispatcherGithubAuthBridge:
+    def test_uses_dispatcher_home_when_profile_lacks_gh_auth(self, tmp_path):
+        operator_home = tmp_path / "operator"
+        operator_gh = operator_home / ".config" / "gh"
+        operator_gh.mkdir(parents=True)
+        (operator_gh / "hosts.yml").write_text("github.com: {}\n")
+        profile_home = tmp_path / "profiles" / "ops"
+        (profile_home / "home").mkdir(parents=True)
+
+        bridge = kb._resolve_dispatcher_github_auth_bridge(
+            {"HOME": str(operator_home)},
+            str(profile_home),
+        )
+
+        assert bridge == (str(operator_home), str(operator_gh))
+
+    def test_profile_specific_gh_auth_wins(self, tmp_path):
+        operator_home = tmp_path / "operator"
+        operator_gh = operator_home / ".config" / "gh"
+        operator_gh.mkdir(parents=True)
+        (operator_gh / "hosts.yml").write_text("github.com: {}\n")
+        profile_home = tmp_path / "profiles" / "ops"
+        profile_gh = profile_home / "home" / ".config" / "gh"
+        profile_gh.mkdir(parents=True)
+        (profile_gh / "hosts.yml").write_text("github.com: {}\n")
+
+        bridge = kb._resolve_dispatcher_github_auth_bridge(
+            {"HOME": str(operator_home)},
+            str(profile_home),
+        )
+
+        assert bridge is None
+
+    def test_bridge_can_be_disabled(self, tmp_path):
+        operator_home = tmp_path / "operator"
+        operator_gh = operator_home / ".config" / "gh"
+        operator_gh.mkdir(parents=True)
+        (operator_gh / "hosts.yml").write_text("github.com: {}\n")
+
+        bridge = kb._resolve_dispatcher_github_auth_bridge(
+            {"HOME": str(operator_home), "HERMES_KANBAN_GITHUB_AUTH_BRIDGE": "off"},
+            str(tmp_path / "profile"),
+        )
+
+        assert bridge is None
+
+
 # ---------------------------------------------------------------------------
 # Links + dependency resolution
 # ---------------------------------------------------------------------------
@@ -166,6 +213,34 @@ def test_claim_fails_on_non_ready(kanban_home):
         kb.link_tasks(conn, p, t)
         assert kb.get_task(conn, t).status == "todo"
         assert kb.claim_task(conn, t) is None
+
+
+def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="delayed recheck", assignee="ops")
+        assert kb.schedule_task(conn, t, reason="run next week") is True
+        task = kb.get_task(conn, t)
+        assert task.status == "scheduled"
+        assert kb.claim_task(conn, t) is None
+
+        events = kb.list_events(conn, t)
+        assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
+
+
+def test_unblock_scheduled_rechecks_parent_gate(kanban_home):
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child", parents=[parent])
+        assert kb.get_task(conn, child).status == "todo"
+        assert kb.schedule_task(conn, child, reason="wait until tomorrow") is True
+
+        assert kb.unblock_task(conn, child) is True
+        assert kb.get_task(conn, child).status == "todo"
+
+        kb.complete_task(conn, parent)
+        assert kb.schedule_task(conn, child, reason="second timer") is True
+        assert kb.unblock_task(conn, child) is True
+        assert kb.get_task(conn, child).status == "ready"
 
 
 def test_stale_claim_reclaimed(kanban_home, monkeypatch):
