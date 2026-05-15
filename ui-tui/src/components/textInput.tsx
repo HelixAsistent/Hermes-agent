@@ -1,9 +1,11 @@
 import type { InputEvent, Key } from '@hermes/ink'
 import * as Ink from '@hermes/ink'
+import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useEffect, useMemo, useRef, useState } from 'react'
 
 import { setInputSelection } from '../app/inputSelectionStore.js'
-import { readClipboardText, writeClipboardText } from '../lib/clipboard.js'
+import { $terminalEnvironment } from '../app/terminalEnvironmentStore.js'
+import { readClipboardText, writeClipboardSmart } from '../lib/clipboard.js'
 import { cursorLayout, offsetFromPosition } from '../lib/inputMetrics.js'
 import {
   DEFAULT_VOICE_RECORD_KEY,
@@ -13,6 +15,7 @@ import {
   isVoiceToggleKey,
   type ParsedVoiceRecordKey
 } from '../lib/platform.js'
+import { classifyKeyEvent } from '../lib/terminalShortcuts.js'
 
 type InkExt = typeof Ink & {
   stringWidth: (s: string) => number
@@ -333,6 +336,7 @@ export function TextInput({
   const fwdDel = useFwdDelete(focus)
   const termFocus = useTerminalFocus()
   const { stdout } = useStdout()
+  const { capabilities } = useStore($terminalEnvironment)
 
   const curRef = useRef(cur)
   const selRef = useRef<null | { end: number; start: number }>(null)
@@ -743,7 +747,11 @@ export function TextInput({
     const normalized = selRange()
 
     if (isMac && normalized) {
-      void writeClipboardText(vRef.current.slice(normalized.start, normalized.end))
+      void writeClipboardSmart(
+        vRef.current.slice(normalized.start, normalized.end),
+        undefined,
+        stdout ?? process.stdout
+      )
     }
   }
 
@@ -768,7 +776,13 @@ export function TextInput({
 
   useInput(
     (inp: string, k: Key, event: InputEvent) => {
-      const eventRaw = event.keypress.raw
+      const shortcut = classifyKeyEvent({
+        input: inp,
+        raw: event.keypress.raw ?? '',
+        key: k,
+        caps: capabilities,
+        state: { hasSelection: !!selected, busy: false }
+      })
 
       // Configured voice shortcut wins over composer-level defaults like
       // paste/copy so users who bind voice to ctrl+v / alt+v / cmd+v
@@ -779,12 +793,7 @@ export function TextInput({
         return
       }
 
-      if (
-        eventRaw === '\x1bv' ||
-        eventRaw === '\x1bV' ||
-        eventRaw === '\x16' ||
-        (isMac && isActionMod(k) && inp.toLowerCase() === 'v')
-      ) {
+      if (shortcut.type === 'paste' && shortcut.source === 'hotkey') {
         if (cbPaste.current) {
           return void emitPaste({ cursor: curRef.current, hotkey: true, text: '', value: vRef.current })
         }
@@ -800,15 +809,22 @@ export function TextInput({
         return
       }
 
-      if (isMac && isActionMod(k) && inp.toLowerCase() === 'c') {
+      if (shortcut.type === 'copy') {
         const range = selRange()
 
         if (range) {
           const text = vRef.current.slice(range.start, range.end)
 
-          void writeClipboardText(text)
+          void writeClipboardSmart(text, undefined, stdout ?? process.stdout)
         }
 
+        return
+      }
+
+      if (
+        shortcut.type === 'interrupt' ||
+        (shortcut.type === 'noop' && inp.length > 0 && (k.ctrl || k.meta || k.super))
+      ) {
         return
       }
 
@@ -1038,7 +1054,7 @@ export function TextInput({
           e.stopImmediatePropagation?.()
           const decision = decideRightClickAction(vRef.current, selRange())
           if (decision.action === 'copy') {
-            void writeClipboardText(decision.text)
+            void writeClipboardSmart(decision.text, undefined, stdout ?? process.stdout)
 
             return
           }
