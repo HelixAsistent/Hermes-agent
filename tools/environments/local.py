@@ -18,6 +18,46 @@ _IS_WINDOWS = platform.system() == "Windows"
 logger = logging.getLogger(__name__)
 
 
+# Matches the leading `/c/`, `/d/`, … prefix that MSYS2 / Git Bash exposes
+# for Windows drive letters.  Compiled at import time because every terminal
+# invocation on Windows runs this check on its cwd.
+_MSYS_DRIVE_RE = re.compile(r"^/([a-zA-Z])/(.*)", re.DOTALL)
+
+
+def _msys_to_windows_path(path: str) -> str:
+    """Convert an MSYS2 / Git Bash-style path to a native Windows path.
+
+    Git Bash, MSYS2, and Cygwin-without-prefix expose drives as ``/c/Users/…``
+    instead of ``C:\\Users\\…``.  Python's :func:`os.path.isdir` — and the
+    ``cwd=`` keyword of :class:`subprocess.Popen` — do not understand the MSYS
+    form and treat it as a missing path.  This drives the symptom in #23846:
+    every terminal call inside a Git Bash-hosted Hermes session prints
+    ``LocalEnvironment cwd '/c/Users/user' is missing on disk`` even though the
+    directory exists and the command succeeds.
+
+    Examples (on a Windows host)::
+
+        /c/Users/user        -> C:\\Users\\user
+        /D/Projects/x        -> D:\\Projects\\x
+        /c/                  -> C:\\
+        /etc/foo             -> /etc/foo            (no drive prefix)
+        C:\\Users\\user       -> C:\\Users\\user      (already native)
+        ""                   -> ""
+
+    On non-Windows hosts this is intentionally a no-op — ``/c/...`` is a
+    perfectly legitimate POSIX filesystem path on Linux/macOS and must not
+    be rewritten.  ``_IS_WINDOWS`` is evaluated at import time so the cost
+    of this guard is a single attribute lookup on the hot path.
+    """
+    if not _IS_WINDOWS or not path:
+        return path
+    m = _MSYS_DRIVE_RE.match(path)
+    if not m:
+        return path
+    drive, rest = m.group(1).upper(), m.group(2)
+    return f"{drive}:\\" + rest.replace("/", "\\")
+
+
 def _resolve_safe_cwd(cwd: str) -> str:
     """Return ``cwd`` if it exists as a directory, else the nearest existing
     ancestor.  Falls back to ``tempfile.gettempdir()`` only if walking up the
@@ -29,7 +69,12 @@ def _resolve_safe_cwd(cwd: str) -> str:
     (issue #17558).  Without this guard, ``subprocess.Popen(..., cwd=...)``
     raises ``FileNotFoundError`` before bash starts, wedging every subsequent
     terminal call until the gateway restarts.
+
+    The input is first normalized through :func:`_msys_to_windows_path` so a
+    Git Bash style ``/c/Users/...`` cwd is checked against the real Windows
+    filesystem rather than being misreported as missing (#23846).
     """
+    cwd = _msys_to_windows_path(cwd)
     if cwd and os.path.isdir(cwd):
         return cwd
     parent = os.path.dirname(cwd) if cwd else ""
@@ -450,6 +495,14 @@ class LocalEnvironment(BaseEnvironment):
         args = [bash, "-l", "-c", cmd_string] if login else [bash, "-c", cmd_string]
         run_env = _make_run_env(self.env)
 
+        # On Windows, ``self.cwd`` may be a Git Bash-style path (``/c/Users/…``)
+        # captured from ``pwd`` inside the user's shell.  Normalize it to a
+        # native Windows path *before* the existence check below so
+        # ``os.path.isdir`` agrees with reality — otherwise every terminal
+        # command would emit a bogus "cwd missing on disk" warning on Git
+        # Bash hosts (#23846).  No-op on non-Windows hosts.
+        self.cwd = _msys_to_windows_path(self.cwd)
+
         # Recover when the cwd has been deleted out from under us — usually by
         # a previous tool call that ran ``rm -rf`` on its own working dir
         # (issue #17558).  Popen would otherwise raise FileNotFoundError on
@@ -465,11 +518,11 @@ class LocalEnvironment(BaseEnvironment):
             )
             self.cwd = safe_cwd
 
-        # On Windows, self.cwd may be a Git Bash-style path (/c/Users/...)
-        # from pwd output. subprocess.Popen needs a native Windows path.
-        _popen_cwd = self.cwd
-        if _IS_WINDOWS and _popen_cwd and re.match(r'^/[a-zA-Z]/', _popen_cwd):
-            _popen_cwd = _popen_cwd[1].upper() + ':' + _popen_cwd[2:].replace('/', '\\')
+        # ``self.cwd`` is already in native form by the time we reach here
+        # (the MSYS normalization above runs unconditionally on Windows), so
+        # this helper call is idempotent.  Kept as defense-in-depth in case a
+        # future caller bypasses the normalization above.
+        _popen_cwd = _msys_to_windows_path(self.cwd)
 
         proc = subprocess.Popen(
             args,
@@ -571,10 +624,16 @@ class LocalEnvironment(BaseEnvironment):
         ``pwd -P`` on a deleted cwd can leave a stale value in the marker
         file, and propagating it would re-wedge the next ``Popen``.  The
         ``_run_bash`` recovery path will resolve a safe fallback if needed.
+
+        On Git Bash hosts, ``pwd -P`` returns MSYS-form paths
+        (``/c/Users/...``); normalize to the native form before the
+        :func:`os.path.isdir` check so a successful ``cd`` inside bash is
+        actually tracked instead of being silently rejected (#23846).
         """
         try:
             with open(self._cwd_file, encoding="utf-8") as f:
                 cwd_path = f.read().strip()
+            cwd_path = _msys_to_windows_path(cwd_path)
             if cwd_path and os.path.isdir(cwd_path):
                 self.cwd = cwd_path
         except (OSError, FileNotFoundError):
