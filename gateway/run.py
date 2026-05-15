@@ -6429,6 +6429,9 @@ class GatewayRunner:
                 execute=_do_reset,
             )
 
+        if canonical == "start":
+            return await self._handle_start_command(event)
+
         if canonical == "topic":
             return await self._handle_topic_command(event)
         
@@ -8851,6 +8854,23 @@ class GatewayRunner:
             "\n".join(lines),
             getattr(getattr(event, "source", None), "platform", None),
         )
+
+    async def _handle_start_command(self, event: MessageEvent) -> str:
+        """Handle /start command - welcome message for new users."""
+        lines = [
+            "👋 **Welcome to Hermes!**\n",
+            "I'm an AI agent with full system access — I can write code, browse the web, manage files, run commands, and much more.\n",
+            "**Quick start:**",
+            "• Just send me a message — no commands needed",
+            "• Send a voice message and I'll transcribe it",
+            "• Send an image and I'll analyze it\n",
+            "**Useful commands:**",
+            "`/new` — Start a fresh session",
+            "`/model` — Switch AI model",
+            "`/commands` — Browse all commands",
+            "`/help` — Show command list",
+        ]
+        return "\n".join(lines)
 
     async def _handle_commands_command(self, event: MessageEvent) -> str:
         """Handle /commands [page] - paginated list of all commands and skills."""
