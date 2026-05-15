@@ -268,18 +268,11 @@ def render_codex_toml_section(
         return "\n".join(out) + "\n"
 
     if default_permission_profile:
-        # Codex's config schema: `default_permissions` is a top-level
-        # string referencing a profile name. Built-in profile names start
-        # with ":" (":workspace-write", ":read-only", ":full-access"). The
-        # [permissions] table is for *user-defined* named profiles with
-        # structured fields — not what we want.
-        normalized = (
-            default_permission_profile
-            if default_permission_profile.startswith(":")
-            else f":{default_permission_profile}"
-        )
-        out.append("")
-        out.append(f"default_permissions = {_format_toml_value(normalized)}")
+        # NOTE: default_permissions is now emitted in migrate() at the top
+        # of the rewritten file to avoid TOML scope ambiguity with
+        # pre-existing user [mcp_servers.X] tables.  Do NOT emit it here
+        # (fixes #26250 Bug A).
+        pass
 
     if servers:
         for name in sorted(servers.keys()):
@@ -348,6 +341,36 @@ def _strip_existing_managed_block(toml_text: str) -> str:
             continue
         out.append(line)
     return "".join(out)
+
+
+def _scan_existing_plugins(toml_text: str) -> set[tuple[str, str]]:
+    """Scan *toml_text* for [plugins."<name>@<marketplace>"] tables outside
+    the managed block and return their (name, marketplace) tuples.  Used to
+    prevent duplicate plugin entries when migrate() re-runs after codex
+    itself has written plugin stanzas above/below the managed block.
+
+    Fixes #26250 Bug B — duplicated [plugins.X] tables on re-migration.
+    """
+    import re
+    # Pattern matches: [plugins."some-name@some-marketplace"] or
+    # [plugins.simple-name] (unquoted single-word names)
+    pattern = re.compile(
+        r'^\[plugins\."?([^"@]+)"?@?([^"]+)?"?\]',
+        re.MULTILINE,
+    )
+    found: set[tuple[str, str]] = set()
+    # Skip past the managed block if present
+    text = toml_text
+    mk_start = text.find(MIGRATION_MARKER)
+    mk_end = text.find(MIGRATION_END_MARKER)
+    if mk_start >= 0 and mk_end > mk_start:
+        # Only scan content OUTSIDE the managed block
+        text = text[:mk_start] + text[mk_end + len(MIGRATION_END_MARKER):]
+    for m in pattern.finditer(text):
+        name = m.group(1).strip().strip('"')
+        marketplace = (m.group(2) or "openai-curated").strip().strip('"')
+        found.add((name, marketplace))
+    return found
 
 
 def _query_codex_plugins(
@@ -438,21 +461,21 @@ def _build_hermes_tools_mcp_entry() -> dict:
 
     The command runs the worktree's Python via the current sys.executable
     so a hermes installed under /opt/, /usr/local/, or a venv all work.
-    HERMES_HOME and PYTHONPATH are passed through so the spawned process
-    sees the same config + module layout the user is running."""
+    The spawned process inherits the parent's environment — HERMES_HOME
+    and PYTHONPATH are intentionally NOT burned into config.toml to avoid
+    stale-path issues (fixes #26250 Bug C)."""
     import sys
 
+    # NOTE: HERMES_HOME and PYTHONPATH are intentionally NOT burned into
+    # the config.toml because they are process-level environment variables
+    # that change between profiles, test runs, and deployments.  Hardcoding
+    # them here causes stale-path issues (e.g. a long-deleted pytest tempdir
+    # or an old profile path) that silently break the MCP server on next
+    # launch.  The MCP subprocess inherits the parent's environment when
+    # codex spawns it, so passing through is unnecessary — the values that
+    # were active at migrate-time are not the values that will be active
+    # when codex actually launches the tool server (fixes #26250 Bug C).
     env: dict[str, str] = {}
-    # HERMES_HOME passes through if set so the MCP subprocess sees the
-    # same config / auth / sessions DB as the parent CLI.
-    hermes_home = os.environ.get("HERMES_HOME")
-    if hermes_home:
-        env["HERMES_HOME"] = hermes_home
-    # PYTHONPATH passes through so a worktree-launched hermes finds the
-    # branch's modules instead of the installed package.
-    pythonpath = os.environ.get("PYTHONPATH")
-    if pythonpath:
-        env["PYTHONPATH"] = pythonpath
     # Quiet mode + redaction defaults so the MCP wire stays clean.
     env["HERMES_QUIET"] = "1"
     env["HERMES_REDACT_SECRETS"] = env.get("HERMES_REDACT_SECRETS", "true")
@@ -556,14 +579,49 @@ def migrate(
         if "hermes-tools" not in report.migrated:
             report.migrated.append("hermes-tools")
 
+    # Deduplicate plugins against existing [plugins.X] entries outside the
+    # managed block (fixes #26250 Bug B — duplicated plugin entries on re-migration
+    # when codex itself wrote plugin stanzas above/below our managed block).
+    if plugins and target.exists():
+        try:
+            existing_text = target.read_text(encoding="utf-8")
+            existing_plugins = _scan_existing_plugins(existing_text)
+            if existing_plugins:
+                before = len(plugins)
+                plugins = [
+                    p for p in plugins
+                    if (p.get("name", ""), p.get("marketplace", "openai-curated"))
+                    not in existing_plugins
+                ]
+                skipped_count = before - len(plugins)
+                if skipped_count:
+                    logger.info(
+                        "Skipped %d plugin(s) already present outside managed block",
+                        skipped_count,
+                    )
+        except Exception:
+            pass
+
     # Build the new managed block
     managed_block = render_codex_toml_section(
         translated, plugins=plugins,
         default_permission_profile=default_permission_profile,
     )
 
+    # Compute default_permissions line once (shared by both paths below).
+    if default_permission_profile:
+        normalized = (
+            default_permission_profile
+            if default_permission_profile.startswith(":")
+            else f":{default_permission_profile}"
+        )
+        _default_line = f"default_permissions = {_format_toml_value(normalized)}\n"
+    else:
+        _default_line = ""
+
     # Read existing codex config if any, strip the prior managed block,
-    # append the new one.
+    # append the new one.  Prepend _default_line at the very top so TOML
+    # never parses it as a key of a pre-existing [mcp_servers.*] table.
     if target.exists():
         try:
             existing = target.read_text(encoding="utf-8")
@@ -575,12 +633,12 @@ def migrate(
         if without_managed and not without_managed.endswith("\n"):
             without_managed += "\n"
         new_text = (
-            without_managed.rstrip("\n") + "\n\n" + managed_block
+            _default_line + without_managed.rstrip("\n") + "\n\n" + managed_block
             if without_managed.strip()
-            else managed_block
+            else _default_line + managed_block
         )
     else:
-        new_text = managed_block
+        new_text = _default_line + managed_block
 
     if dry_run:
         return report
