@@ -213,6 +213,7 @@ AUTHOR_MAP = {
     "tony@tonysimons.dev": "asimons81",
     "jetha@google.com": "jethac",
     "jani@0xhoneyjar.xyz": "deep-name",
+    "xiayu@kingsoft.com": "AgentArcLab",
     # LINE messaging plugin (synthesis PR)
     "32443648+leepoweii@users.noreply.github.com": "leepoweii",
     "openclaw@liyangchen.me": "liyoungc",
