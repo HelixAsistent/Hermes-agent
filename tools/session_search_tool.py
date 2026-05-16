@@ -2,19 +2,16 @@
 """
 Session Search Tool - Long-Term Conversation Recall
 
-Searches past session transcripts in SQLite via FTS5, then summarizes the top
-matching sessions using the configured auxiliary session_search model (same
-pattern as web_extract). By default, auxiliary "auto" routing uses the main
-chat provider/model unless the user overrides auxiliary.session_search.
-Returns focused summaries of past conversations rather than raw transcripts,
-keeping the main model's context window clean.
+Searches past session transcripts in SQLite via FTS5. Keyword search defaults
+to fast snippet/context hits without any LLM call; callers can opt into focused
+LLM summaries with mode="summary" when deeper recall is worth the latency.
 
 Flow:
   1. FTS5 search finds matching messages ranked by relevance
   2. Groups by session, takes the top N unique sessions (default 3)
-  3. Loads each session's conversation, truncates to ~100k chars centered on matches
-  4. Sends to the configured auxiliary model with a focused summarization prompt
-  5. Returns per-session summaries with metadata
+  3. Fast mode returns snippets and nearby context immediately
+  4. Summary mode loads each session, truncates around matches, and calls an LLM
+  5. Returns per-session hits/summaries with metadata
 """
 
 import asyncio
@@ -26,6 +23,62 @@ from typing import Dict, Any, List, Optional, Union
 
 from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
 MAX_SESSION_CHARS = 100_000
+
+
+# Default mode is fast unless the user sets ``auxiliary.session_search.default_mode``
+# in ~/.hermes/config.yaml. Only ``fast`` and ``summary`` are valid — guided
+# requires anchors. Resolver is lru_cache-wrapped so the YAML read happens at
+# most once per process; restart to pick up config changes.
+_VALID_DEFAULT_MODES = ("fast", "summary")
+_FALLBACK_DEFAULT_MODE = "fast"
+
+
+def _resolve_user_default_mode() -> str:
+    """Look up ``auxiliary.session_search.default_mode`` from ~/.hermes/config.yaml.
+
+    Returns ``_FALLBACK_DEFAULT_MODE`` (``"fast"``) if unset, invalid, or the
+    config loader is unavailable (e.g. tests, tools loaded outside the CLI).
+    Logs a one-time warning on invalid values so users get feedback when they
+    typo their config.
+    """
+    try:
+        from hermes_cli.config import load_config
+        config = load_config() or {}
+    except ImportError:
+        logging.debug("hermes_cli.config not available; default_mode falls back to %r", _FALLBACK_DEFAULT_MODE)
+        return _FALLBACK_DEFAULT_MODE
+    except Exception as e:
+        logging.debug("Failed to load config for session_search default_mode: %s", e, exc_info=True)
+        return _FALLBACK_DEFAULT_MODE
+
+    raw = (
+        config.get("auxiliary", {})
+        .get("session_search", {})
+        .get("default_mode")
+    )
+    if raw is None:
+        return _FALLBACK_DEFAULT_MODE
+    if not isinstance(raw, str):
+        logging.warning(
+            "auxiliary.session_search.default_mode in config.yaml must be a string, got %r — falling back to %r",
+            raw, _FALLBACK_DEFAULT_MODE,
+        )
+        return _FALLBACK_DEFAULT_MODE
+    normalised = raw.strip().lower()
+    if normalised not in _VALID_DEFAULT_MODES:
+        logging.warning(
+            "auxiliary.session_search.default_mode=%r is not one of %s — falling back to %r. "
+            "(guided requires anchors and cannot be a default.)",
+            raw, _VALID_DEFAULT_MODES, _FALLBACK_DEFAULT_MODE,
+        )
+        return _FALLBACK_DEFAULT_MODE
+    return normalised
+
+
+# Process-level cache so repeated session_search calls don't re-read YAML.
+# Cleared by tests via _resolve_user_default_mode.cache_clear() when needed.
+import functools  # noqa: E402  — local to the cache wrap
+_resolve_user_default_mode = functools.lru_cache(maxsize=1)(_resolve_user_default_mode)
 MAX_SUMMARY_TOKENS = 10000
 
 
@@ -197,8 +250,16 @@ def _truncate_around_matches(
 
 async def _summarize_session(
     conversation_text: str, query: str, session_meta: Dict[str, Any]
-) -> Optional[str]:
-    """Summarize a single session conversation focused on the search query."""
+) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Summarize a single session conversation focused on the search query.
+
+    Returns ``(content, usage)`` where ``usage`` is a dict with
+    ``{model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens}``
+    parsed from the aux LLM response, or ``None`` when the model didn't surface
+    usage data. The usage dict lets callers attribute the cost of summary-mode
+    aux calls back to the parent session — without this, summary-mode spend is
+    invisible to per-session accounting.
+    """
     system_prompt = (
         "You are reviewing a past conversation transcript to help recall what happened. "
         "Summarize the conversation with a focus on the search topic. Include:\n"
@@ -235,17 +296,18 @@ async def _summarize_session(
                 max_tokens=MAX_SUMMARY_TOKENS,
             )
             content = extract_content_or_reasoning(response)
+            usage = _extract_aux_usage(response)
             if content:
-                return content
+                return content, usage
             # Reasoning-only / empty — let the retry loop handle it
             logging.warning("Session search LLM returned empty content (attempt %d/%d)", attempt + 1, max_retries)
             if attempt < max_retries - 1:
                 await asyncio.sleep(1 * (attempt + 1))
                 continue
-            return content
+            return content, usage
         except RuntimeError:
             logging.warning("No auxiliary model available for session summarization")
-            return None
+            return None, None
         except Exception as e:
             if attempt < max_retries - 1:
                 await asyncio.sleep(1 * (attempt + 1))
@@ -256,7 +318,48 @@ async def _summarize_session(
                     e,
                     exc_info=True,
                 )
-                return None
+                return None, None
+
+
+def _extract_aux_usage(response: Any) -> Optional[Dict[str, Any]]:
+    """Pull usage data off an aux LLM response, normalising provider variants.
+
+    Returns ``None`` when the response carries no usage info (test mocks,
+    providers that don't surface it). Returns a dict with the fields we care
+    about for cost attribution otherwise. Reads both OpenAI-style
+    (``prompt_tokens``/``completion_tokens``) and Anthropic-style
+    (``input_tokens``/``output_tokens``) usage shapes.
+    """
+    usage = getattr(response, "usage", None)
+    if not usage:
+        return None
+    # Provider variants — read whichever is populated.
+    input_tokens = (
+        getattr(usage, "input_tokens", None)
+        or getattr(usage, "prompt_tokens", None)
+        or 0
+    )
+    output_tokens = (
+        getattr(usage, "output_tokens", None)
+        or getattr(usage, "completion_tokens", None)
+        or 0
+    )
+    # Anthropic prompt-caching fields.
+    cache_read = getattr(usage, "cache_read_input_tokens", None) or 0
+    cache_create = getattr(usage, "cache_creation_input_tokens", None) or 0
+    # OpenAI-style cached tokens may live under prompt_tokens_details.
+    if not cache_read:
+        details = getattr(usage, "prompt_tokens_details", None)
+        if details:
+            cache_read = getattr(details, "cached_tokens", 0) or 0
+    model = getattr(response, "model", None)
+    return {
+        "model": model,
+        "input_tokens": int(input_tokens or 0),
+        "output_tokens": int(output_tokens or 0),
+        "cache_read_tokens": int(cache_read or 0),
+        "cache_creation_tokens": int(cache_create or 0),
+    }
 
 
 # Sources that are excluded from session browsing/searching by default.
@@ -322,19 +425,380 @@ def _list_recent_sessions(db, limit: int, current_session_id: str = None) -> str
         return tool_error(f"Failed to list recent sessions: {e}", success=False)
 
 
+def _guided_drill_down(
+    db,
+    session_id: str,
+    around_message_id,
+    window: int,
+    current_session_id: str = None,
+    anchors: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Anchored drill-down for ``mode='guided'`` of ``session_search``.
+
+    Returns a JSON string carrying one or more windows of messages — each
+    centred on a specific message id in a specific session. No FTS5, no
+    auxiliary LLM, no 100k-char truncation — N indexed DB lookups (where
+    N = number of anchors).
+
+    Two input shapes (use one):
+
+      * **Single anchor** (back-compat): pass ``session_id`` and
+        ``around_message_id`` directly. Internally normalised to a single-
+        element ``anchors`` list. Response always carries ``windows``
+        as a list, plus the legacy single-anchor fields at the top level
+        when there's exactly one anchor.
+
+      * **Multi-anchor**: pass ``anchors=[{"session_id":..., "around_message_id":...}, ...]``.
+        The agent picks the most promising K hits from a wider fast call
+        and drills into all of them at once — same conversation in the
+        steering loop, more context per turn.
+
+    Each anchor is validated independently. Per-anchor failures (missing
+    session, anchor not in session, current-lineage rejection) become
+    error entries inside the response's ``windows`` list rather than
+    aborting the whole call. ``window`` is shared across all anchors
+    and clamped to ``[1, 20]`` (silent, matches the existing limit-clamp
+    pattern).
+    """
+    # 1. Normalise inputs into a single ``anchors`` list. Three shapes:
+    #    (a) anchors= parameter is set (preferred for multi-anchor)
+    #    (b) session_id + around_message_id (single-anchor back-compat)
+    #    (c) neither set → user-facing error
+    if anchors:
+        if not isinstance(anchors, list):
+            return tool_error(
+                "guided mode: 'anchors' must be a list of {session_id, around_message_id} dicts",
+                success=False,
+            )
+        normalised_anchors = anchors
+    elif session_id or around_message_id is not None:
+        normalised_anchors = [{
+            "session_id": session_id,
+            "around_message_id": around_message_id,
+        }]
+    else:
+        return tool_error(
+            "guided mode requires either anchors=[...] or session_id+around_message_id "
+            "(use match_message_id+session_id from a prior fast-mode hit)",
+            success=False,
+        )
+
+    if len(normalised_anchors) == 0:
+        return tool_error(
+            "guided mode: anchors list is empty (pass at least one {session_id, around_message_id})",
+            success=False,
+        )
+
+    # 2. Window clamp (shared across all anchors). Matches the existing
+    #    limit-clamp pattern (silent).
+    if not isinstance(window, int):
+        try:
+            window = int(window)
+        except (TypeError, ValueError):
+            window = 5
+    window = max(1, min(window, 20))
+
+    # 3. Helper: resolve to lineage root (used by the current-lineage
+    #    rejection check below).
+    def _resolve_to_parent(sid: str) -> str:
+        visited = set()
+        cur = sid
+        while cur and cur not in visited:
+            visited.add(cur)
+            try:
+                meta = db.get_session(cur)
+                if not meta:
+                    break
+                parent = meta.get("parent_session_id")
+                if parent:
+                    cur = parent
+                else:
+                    break
+            except Exception as e:
+                logging.debug("Error resolving parent for %s: %s", cur, e, exc_info=True)
+                break
+        return cur
+
+    current_root = _resolve_to_parent(current_session_id) if current_session_id else None
+
+    # 4. Drill into each anchor. Per-anchor errors are recorded inline
+    #    rather than aborting the whole call — the agent can still use
+    #    successful drills even if one anchor was malformed.
+    windows_out: List[Dict[str, Any]] = []
+    for raw_anchor in normalised_anchors:
+        if not isinstance(raw_anchor, dict):
+            windows_out.append({
+                "success": False,
+                "error": "anchor must be a dict with session_id + around_message_id",
+            })
+            continue
+
+        a_sid = raw_anchor.get("session_id")
+        a_msg = raw_anchor.get("around_message_id")
+
+        if not a_sid or not isinstance(a_sid, str) or not a_sid.strip():
+            windows_out.append({
+                "success": False,
+                "error": "anchor missing session_id",
+                "anchor": raw_anchor,
+            })
+            continue
+        a_sid = a_sid.strip()
+
+        try:
+            a_msg_id = int(a_msg)
+        except (TypeError, ValueError):
+            windows_out.append({
+                "success": False,
+                "error": "anchor missing or non-integer around_message_id",
+                "anchor": raw_anchor,
+            })
+            continue
+
+        # Current-lineage rejection: per-anchor, so other valid anchors
+        # in a multi-anchor call still drill.
+        if current_root:
+            target_root = _resolve_to_parent(a_sid)
+            if target_root and target_root == current_root:
+                windows_out.append({
+                    "success": False,
+                    "error": "anchor rejects drill-down into the current session lineage — those messages are already in your active context",
+                    "session_id": a_sid,
+                    "around_message_id": a_msg_id,
+                })
+                continue
+
+        # Session existence check.
+        try:
+            session_meta = db.get_session(a_sid) or {}
+        except Exception as e:
+            logging.debug("get_session failed for %s: %s", a_sid, e, exc_info=True)
+            session_meta = {}
+        if not session_meta:
+            windows_out.append({
+                "success": False,
+                "error": f"session_id not found: {a_sid}",
+                "session_id": a_sid,
+                "around_message_id": a_msg_id,
+            })
+            continue
+
+        # Fetch the window + bookends. ``get_anchored_view`` filters tool-response
+        # noise from the window (anchor itself is preserved regardless of role)
+        # and returns up to ``bookend`` user/assistant messages from the session
+        # head and tail — but only when those slices don't overlap the window.
+        # See SessionDB.get_anchored_view for the contract.
+        try:
+            view = db.get_anchored_view(a_sid, a_msg_id, window=window, bookend=3)
+            messages = view.get("window") or []
+            bookend_start = view.get("bookend_start") or []
+            bookend_end = view.get("bookend_end") or []
+        except Exception as e:
+            logging.debug("get_anchored_view failed: %s", e, exc_info=True)
+            windows_out.append({
+                "success": False,
+                "error": f"failed to load messages around {a_msg_id} in {a_sid}: {e}",
+                "session_id": a_sid,
+                "around_message_id": a_msg_id,
+            })
+            continue
+
+        # Safety net: the agent (or memory, or a legacy caller) may pair a
+        # parent/lineage-root session_id with a message_id that actually
+        # lives in a descendant (child) session. Before this commit, fast
+        # mode returned exactly that broken pair. We now emit the matching
+        # raw sid in fast mode, but guided should remain forgiving for
+        # callers that haven't updated yet.
+        #
+        # Recovery rule: locate the real owning session by message id; if
+        # that session is in the same lineage as ``a_sid``, transparently
+        # rebind and refetch. Record a warning so the rebind is visible.
+        rebind_warning = None
+        if not messages:
+            owning = None
+            # Prefer a helper if SessionDB exposes one (forward-compat).
+            try:
+                if hasattr(db, "get_session_id_for_message"):
+                    owning = db.get_session_id_for_message(a_msg_id)
+            except Exception as e:
+                logging.debug("get_session_id_for_message failed: %s", e, exc_info=True)
+                owning = None
+            # Fallback: query through SessionDB._conn (the canonical connection).
+            if not owning:
+                try:
+                    conn = getattr(db, "_conn", None)
+                    if conn is not None:
+                        row = conn.execute(
+                            "SELECT session_id FROM messages WHERE id = ?",
+                            (a_msg_id,),
+                        ).fetchone()
+                        # sqlite3.Row supports indexing; tuple fallback works too.
+                        owning = row[0] if row else None
+                except Exception as e:
+                    logging.debug("owning-session lookup failed: %s", e, exc_info=True)
+                    owning = None
+
+            if owning and owning != a_sid:
+                # Check same lineage (walk both up to roots).
+                a_root = _resolve_to_parent(a_sid)
+                o_root = _resolve_to_parent(owning)
+                if a_root and o_root and a_root == o_root:
+                    try:
+                        rebind_view = db.get_anchored_view(
+                            owning, a_msg_id, window=window, bookend=3
+                        )
+                        messages = rebind_view.get("window") or []
+                        bookend_start = rebind_view.get("bookend_start") or []
+                        bookend_end = rebind_view.get("bookend_end") or []
+                    except Exception as e:
+                        logging.debug("rebind get_anchored_view failed: %s", e, exc_info=True)
+                        messages = []
+                    if messages:
+                        rebind_warning = (
+                            f"around_message_id {a_msg_id} lives in {owning} "
+                            f"(child of {a_sid}); rebound transparently"
+                        )
+                        # Re-fetch session_meta for the actual owning session.
+                        try:
+                            session_meta = db.get_session(owning) or session_meta
+                        except Exception:
+                            pass
+                        a_sid = owning
+
+        if not messages:
+            windows_out.append({
+                "success": False,
+                "error": f"around_message_id {a_msg_id} not in session_id {a_sid}",
+                "session_id": a_sid,
+                "around_message_id": a_msg_id,
+            })
+            continue
+
+        # Wrap with anchor flag + boundary counts.
+        out_messages = []
+        messages_before = 0
+        messages_after = 0
+        for m in messages:
+            is_anchor = m.get("id") == a_msg_id
+            if not is_anchor and m.get("id", 0) < a_msg_id:
+                messages_before += 1
+            elif not is_anchor:
+                messages_after += 1
+            entry = {
+                "id": m.get("id"),
+                "role": m.get("role"),
+                "content": m.get("content"),
+                "tool_name": m.get("tool_name"),
+                "tool_calls": m.get("tool_calls") or None,
+                "tool_call_id": m.get("tool_call_id"),
+                "timestamp": m.get("timestamp"),
+            }
+            if is_anchor:
+                entry["anchor"] = True
+            # Strip None-valued optional fields to keep payload tight (keep
+            # 'content' even if None, since absent-content is meaningful).
+            entry = {k: v for k, v in entry.items() if v is not None or k in ("content",)}
+            out_messages.append(entry)
+
+        def _shape_bookend(m: Dict[str, Any]) -> Dict[str, Any]:
+            entry = {
+                "id": m.get("id"),
+                "role": m.get("role"),
+                "content": m.get("content"),
+                "timestamp": m.get("timestamp"),
+            }
+            return {k: v for k, v in entry.items() if v is not None or k in ("content",)}
+
+        out_bookend_start = [_shape_bookend(m) for m in bookend_start]
+        out_bookend_end = [_shape_bookend(m) for m in bookend_end]
+
+        success_entry = {
+            "success": True,
+            "session_id": a_sid,
+            "around_message_id": a_msg_id,
+            "session_meta": {
+                "when": _format_timestamp(session_meta.get("started_at")),
+                "source": session_meta.get("source"),
+                "model": session_meta.get("model"),
+                "title": session_meta.get("title"),
+            },
+            "messages": out_messages,
+            "messages_before": messages_before,
+            "messages_after": messages_after,
+            "bookend_start": out_bookend_start,
+            "bookend_end": out_bookend_end,
+        }
+        if rebind_warning:
+            success_entry["warning"] = rebind_warning
+        windows_out.append(success_entry)
+
+    # 5. Top-level response shape. ``windows`` is always a list. For
+    #    single-anchor calls (the common case), we mirror the legacy fields
+    #    at the top level so existing callers / tests continue to work
+    #    without branching on len(windows).
+    response: Dict[str, Any] = {
+        "success": True,
+        "mode": "guided",
+        "window": window,
+        "windows": windows_out,
+        "anchor_count": len(windows_out),
+    }
+    if len(windows_out) == 1:
+        only = windows_out[0]
+        if only.get("success"):
+            response.update({
+                "session_id": only["session_id"],
+                "around_message_id": only["around_message_id"],
+                "session_meta": only["session_meta"],
+                "messages": only["messages"],
+                "messages_before": only["messages_before"],
+                "messages_after": only["messages_after"],
+                "bookend_start": only.get("bookend_start", []),
+                "bookend_end": only.get("bookend_end", []),
+            })
+            if only.get("warning"):
+                response["warning"] = only["warning"]
+        else:
+            # Single-anchor failure: surface as a top-level tool_error so
+            # callers don't have to dig into the windows array for the
+            # error string. Keeps the legacy single-anchor failure shape.
+            return tool_error(only.get("error", "guided drill-down failed"), success=False)
+
+    return json.dumps(response, ensure_ascii=False)
+
+
 def session_search(
-    query: str,
+    query: str = "",
     role_filter: str = None,
     limit: int = 3,
     db=None,
     current_session_id: str = None,
+    mode: str = None,
+    # Guided-mode-only parameters: anchored drill-down into one or more
+    # session+message pairs. Required when mode='guided', ignored otherwise.
+    # Use either the single-anchor pair (session_id + around_message_id) or
+    # the multi-anchor list (anchors=[{session_id, around_message_id}, ...]).
+    session_id: str = None,
+    around_message_id: int = None,
+    window: int = 5,
+    anchors: list = None,
+    # Fast-mode-only temporal bias for ranking. ``None`` keeps FTS5's BM25
+    # ordering (time-neutral); ``"newest"`` / ``"oldest"`` make timestamp
+    # the primary key with rank as the tiebreaker. Silently ignored in
+    # other modes — see schema description.
+    sort: str = None,
 ) -> str:
     """
-    Search past sessions and return focused summaries of matching conversations.
+    Search past sessions, or drill into a specific one.
 
-    Uses FTS5 to find matches, then summarizes the top sessions with the
-    configured auxiliary session_search model.
-    The current session is excluded from results since the agent already has that context.
+    Modes:
+      * fast    — FTS5 snippets + ±1 message context. Cheap discovery.
+      * summary — fetch full session(s), truncate to 100k chars, run aux LLM
+                  recap. Cross-session synthesis at ~30s tool-side cost.
+      * guided  — anchored drill-down. Caller supplies session_id +
+                  around_message_id (typically from a prior fast hit's
+                  match_message_id field) and gets a window of messages
+                  around the anchor with no LLM call and no truncation.
     """
     if db is None:
         try:
@@ -346,6 +810,52 @@ def session_search(
             from hermes_state import format_session_db_unavailable
             return tool_error(format_session_db_unavailable(), success=False)
 
+    # Mode normalisation. ``None`` / empty string / non-string → fall back to
+    # the user's configured default (via ~/.hermes/config.yaml, see
+    # ``_resolve_user_default_mode``). Defaults to "fast" if unset. An explicit
+    # "fast" / "summary" / "guided" wins regardless of config. An unknown
+    # string also falls back to the resolved user default rather than silently
+    # coercing to a hard-coded mode — silent coercion of typos would otherwise
+    # mask user errors.
+    if not isinstance(mode, str) or not mode.strip():
+        mode = _resolve_user_default_mode()
+    else:
+        mode = mode.strip().lower()
+    if mode in ("summarized", "summarise", "summarize", "deep"):
+        mode = "summary"
+    if mode in ("drill", "drilldown", "drill-down", "anchor", "around"):
+        mode = "guided"
+    if mode not in ("fast", "summary", "guided"):
+        mode = _resolve_user_default_mode()
+
+    # Normalise sort — only "newest"/"oldest" are accepted; anything else
+    # collapses to None (FTS5 rank-only). Sort affects fast mode only; logged
+    # and ignored elsewhere so misuse is visible but non-fatal.
+    sort_norm: Optional[str] = None
+    if isinstance(sort, str):
+        candidate = sort.strip().lower()
+        if candidate in ("newest", "oldest"):
+            sort_norm = candidate
+    if sort_norm and mode != "fast":
+        logging.debug(
+            "session_search: sort=%r is fast-mode only; ignored for mode=%s",
+            sort_norm, mode,
+        )
+        sort_norm = None
+
+    # Guided mode is a different shape: it doesn't search, it drills. Branch
+    # before FTS5 so we don't pay for anything we don't use, and so missing-arg
+    # validation happens up front.
+    if mode == "guided":
+        return _guided_drill_down(
+            db=db,
+            session_id=session_id,
+            around_message_id=around_message_id,
+            window=window,
+            current_session_id=current_session_id,
+            anchors=anchors,
+        )
+
     # Defensive: models (especially open-source) may send non-int limit values
     # (None when JSON null, string "int", or even a type object).  Coerce to a
     # safe integer before any arithmetic/comparison to prevent TypeError.
@@ -354,7 +864,7 @@ def session_search(
             limit = int(limit)
         except (TypeError, ValueError):
             limit = 3
-    limit = max(1, min(limit, 5))  # Clamp to [1, 5]
+    limit = max(1, min(limit, 10))  # Clamp to [1, 10]
 
     # Recent sessions mode: when query is empty, return metadata for recent sessions.
     # No LLM calls — just DB queries for titles, previews, timestamps.
@@ -364,23 +874,30 @@ def session_search(
     query = query.strip()
 
     try:
-        # Parse role filter
+        # Parse role filter. Defaults to user+assistant; tool messages are
+        # usually noisy and rarely the signal. Caller opts back in via
+        # role_filter='user,assistant,tool' or 'tool'.
         role_list = None
         if role_filter and role_filter.strip():
             role_list = [r.strip() for r in role_filter.split(",") if r.strip()]
+        else:
+            role_list = ["user", "assistant"]
 
-        # FTS5 search -- get matches ranked by relevance
+        # FTS5 search -- get matches ranked by relevance (with optional
+        # temporal bias when sort is set; see param docs).
         raw_results = db.search_messages(
             query=query,
             role_filter=role_list,
             exclude_sources=list(_HIDDEN_SESSION_SOURCES),
             limit=50,  # Get more matches to find unique sessions
             offset=0,
+            sort=sort_norm,
         )
 
         if not raw_results:
             return json.dumps({
                 "success": True,
+                "mode": mode,
                 "query": query,
                 "results": [],
                 "count": 0,
@@ -421,6 +938,13 @@ def session_search(
         # Group by resolved (parent) session_id, dedup, skip the current
         # session lineage. Compression and delegation create child sessions
         # that still belong to the same active conversation.
+        #
+        # IMPORTANT: group BY parent (one entry per conversation lineage), but
+        # preserve the raw FTS5 session_id on the surviving result. Only the
+        # raw sid pairs validly with ``match_message_id``; rewriting it to the
+        # parent produces a {parent_sid, child_message_id} handle that guided
+        # mode cannot resolve. ``parent_session_id`` is exposed separately for
+        # the lineage-root link the user expects to see.
         seen_sessions = {}
         for result in raw_results:
             raw_sid = result["session_id"]
@@ -433,10 +957,60 @@ def session_search(
                 continue
             if resolved_sid not in seen_sessions:
                 result = dict(result)
-                result["session_id"] = resolved_sid
+                # Keep raw_sid as session_id; expose lineage root separately.
+                result["session_id"] = raw_sid
+                if resolved_sid and resolved_sid != raw_sid:
+                    result["parent_session_id"] = resolved_sid
                 seen_sessions[resolved_sid] = result
             if len(seen_sessions) >= limit:
                 break
+
+        if mode == "fast":
+            results = []
+            for lineage_root, match_info in seen_sessions.items():
+                # Emit (raw_sid + match_message_id) so the agent's follow-up
+                # guided call has a valid {session_id, around_message_id}.
+                # ``parent_session_id`` (if different) carries the lineage root.
+                hit_sid = match_info.get("session_id") or lineage_root
+                try:
+                    session_meta = db.get_session(lineage_root) or {}
+                except Exception:
+                    session_meta = {}
+                snippet = match_info.get("snippet") or ""
+                context = match_info.get("context") or []
+                if not isinstance(context, list):
+                    context = []
+                entry = {
+                    "session_id": hit_sid,
+                    "when": _format_timestamp(
+                        session_meta.get("started_at") or match_info.get("session_started")
+                    ),
+                    "source": session_meta.get("source") or match_info.get("source", "unknown"),
+                    "model": session_meta.get("model") or match_info.get("model") or "unknown",
+                    "matched_role": match_info.get("role"),
+                    "match_message_id": match_info.get("id"),
+                    "title": session_meta.get("title") or None,
+                    "snippet": snippet,
+                    "context": context,
+                    "summary": "[Search hit — summary not generated in fast mode] Use snippet/context fields, or set mode='summary' for LLM-generated recall.",
+                }
+                # Only emit parent_session_id when the FTS5 row lives in a
+                # child of the displayed lineage — keeps the common case
+                # (no delegation/compression) tidy.
+                parent_sid = match_info.get("parent_session_id")
+                if parent_sid and parent_sid != hit_sid:
+                    entry["parent_session_id"] = parent_sid
+                results.append(entry)
+
+            return json.dumps({
+                "success": True,
+                "mode": "fast",
+                "query": query,
+                "results": results,
+                "count": len(results),
+                "sessions_searched": len(seen_sessions),
+                "message": "Fast search returned FTS snippets without LLM summarization. Use mode='summary' for focused summaries when needed.",
+            }, ensure_ascii=False)
 
         # Prepare all sessions for parallel summarization
         tasks = []
@@ -458,12 +1032,12 @@ def session_search(
                 )
 
         # Summarize all sessions in parallel
-        async def _summarize_all() -> List[Union[str, Exception]]:
+        async def _summarize_all() -> List[Union[tuple, Exception]]:
             """Summarize all sessions with bounded concurrency."""
             max_concurrency = min(_get_session_search_max_concurrency(), max(1, len(tasks)))
             semaphore = asyncio.Semaphore(max_concurrency)
 
-            async def _bounded_summary(text: str, meta: Dict[str, Any]) -> Optional[str]:
+            async def _bounded_summary(text: str, meta: Dict[str, Any]):
                 async with semaphore:
                     return await _summarize_session(text, query, meta)
 
@@ -493,13 +1067,27 @@ def session_search(
             }, ensure_ascii=False)
 
         summaries = []
+        aux_total = {
+            "model": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "call_count": 0,
+        }
         for (session_id, match_info, conversation_text, session_meta), result in zip(tasks, results):
+            usage: Optional[Dict[str, Any]] = None
             if isinstance(result, Exception):
                 logging.warning(
                     "Failed to summarize session %s: %s",
                     session_id, result, exc_info=True,
                 )
-                result = None
+                summary_text = None
+            elif isinstance(result, tuple):
+                summary_text, usage = result
+            else:
+                # Defensive: a future code path might still return a bare string.
+                summary_text, usage = result, None
 
             # Prefer resolved parent session metadata over FTS5 match metadata.
             # match_info carries source/model from the *child* session that contained
@@ -515,23 +1103,39 @@ def session_search(
                 "model": session_meta.get("model") or match_info.get("model"),
             }
 
-            if result:
-                entry["summary"] = result
+            if summary_text:
+                entry["summary"] = summary_text
             else:
                 # Fallback: raw preview so matched sessions aren't silently
                 # dropped when the summarizer is unavailable (fixes #3409).
                 preview = (conversation_text[:500] + "\n…[truncated]") if conversation_text else "No preview available."
                 entry["summary"] = f"[Raw preview — summarization unavailable]\n{preview}"
 
+            if usage:
+                entry["aux_usage"] = usage
+                aux_total["model"] = aux_total["model"] or usage.get("model")
+                aux_total["input_tokens"] += usage["input_tokens"]
+                aux_total["output_tokens"] += usage["output_tokens"]
+                aux_total["cache_read_tokens"] += usage["cache_read_tokens"]
+                aux_total["cache_creation_tokens"] += usage["cache_creation_tokens"]
+                aux_total["call_count"] += 1
+
             summaries.append(entry)
 
-        return json.dumps({
+        payload = {
             "success": True,
+            "mode": "summary",
             "query": query,
             "results": summaries,
             "count": len(summaries),
             "sessions_searched": len(seen_sessions),
-        }, ensure_ascii=False)
+        }
+        # Only surface aux_usage_total when we actually captured any (test mocks
+        # and providers that don't report usage produce an all-zero/empty dict —
+        # don't pollute the payload in that case).
+        if aux_total["call_count"]:
+            payload["aux_usage_total"] = aux_total
+        return json.dumps(payload, ensure_ascii=False)
 
     except Exception as e:
         logging.error("Session search failed: %s", e, exc_info=True)
@@ -539,7 +1143,7 @@ def session_search(
 
 
 def check_session_search_requirements() -> bool:
-    """Requires SQLite state database and an auxiliary text model."""
+    """Requires SQLite state database; summary mode also needs an auxiliary model."""
     try:
         from hermes_state import DEFAULT_DB_PATH
         return DEFAULT_DB_PATH.parent.exists()
@@ -550,43 +1154,100 @@ def check_session_search_requirements() -> bool:
 SESSION_SEARCH_SCHEMA = {
     "name": "session_search",
     "description": (
-        "Search your long-term memory of past conversations, or browse recent sessions. This is your recall -- "
-        "every past session is searchable, and this tool summarizes what happened.\n\n"
-        "TWO MODES:\n"
-        "1. Recent sessions (no query): Call with no arguments to see what was worked on recently. "
-        "Returns titles, previews, and timestamps. Zero LLM cost, instant. "
-        "Start here when the user asks what were we working on or what did we do recently.\n"
-        "2. Keyword search (with query): Search for specific topics across all past sessions. "
-        "Returns LLM-generated summaries of matching sessions.\n\n"
-        "USE THIS PROACTIVELY when:\n"
-        "- The user says 'we did this before', 'remember when', 'last time', 'as I mentioned'\n"
-        "- The user asks about a topic you worked on before but don't have in current context\n"
-        "- The user references a project, person, or concept that seems familiar but isn't in memory\n"
-        "- You want to check if you've solved a similar problem before\n"
-        "- The user asks 'what did we do about X?' or 'how did we fix Y?'\n\n"
-        "Don't hesitate to search when it is actually cross-session -- it's fast and cheap. "
-        "Better to search and confirm than to guess or ask the user to repeat themselves.\n\n"
-        "Search syntax: keywords joined with OR for broad recall (elevenlabs OR baseten OR funding), "
-        "phrases for exact match (\"docker networking\"), boolean (python NOT java), prefix (deploy*). "
-        "IMPORTANT: Use OR between keywords for best results — FTS5 defaults to AND which misses "
-        "sessions that only mention some terms. If a broad OR query returns nothing, try individual "
-        "keyword searches in parallel. Returns summaries of the top matching sessions."
+        "Search past sessions stored in the local session DB. Three modes plus a default "
+        "browsing mode when no arguments are passed. All three modes operate on the same "
+        "FTS5-indexed message store; they differ in what they return and at what cost.\n\n"
+        "MODES\n\n"
+        "  • mode='fast' — FTS5 snippets across matched sessions. No LLM call. Returns one "
+        "entry per matched session with session_id, match_message_id, a one-message context "
+        "window, and metadata. Use this as the starting move for any recall question — "
+        "discovery and state reconstruction both. The match_message_id is the anchor you "
+        "pass to guided.\n\n"
+        "  • mode='guided' — REQUIRES anchors from a prior fast call. Returns a window of "
+        "raw messages around each anchor plus session bookends (bookend_start, bookend_end). "
+        "No LLM call, no truncation. Single or multi-anchor: pass "
+        "``anchors=[{session_id, around_message_id}, ...]``. Each anchor returns its own "
+        "window in the response's ``windows`` array. Bookends are the first/last "
+        "user+assistant messages of the session, empty when the window already overlaps "
+        "the session head/tail. Tool messages are filtered from the window (the anchor "
+        "itself is preserved even if role='tool').\n\n"
+        "  • mode='summary' — LLM-generated prose synthesis across matched sessions. Issues "
+        "one auxiliary-model call per session in the hit list, so cost scales with whatever "
+        "auxiliary model (or main model fallback) is configured. Returns aux token usage in "
+        "the response (``aux_usage`` per call, ``aux_usage_total`` per batch). Reach for "
+        "this when you genuinely need cross-session prose synthesis in one shot.\n\n"
+        "  • No query, no mode — browses recent sessions chronologically. Returns titles, "
+        "previews, timestamps. No LLM call.\n\n"
+        "DEFAULT MODE\n\n"
+        "  When ``mode=`` is unset, the resolver checks ``auxiliary.session_search.default_mode`` "
+        "in ~/.hermes/config.yaml (accepted values: ``fast`` | ``summary``). If the user "
+        "has set a default, honour it on the first call. With no config, the default is "
+        "``fast``. An explicit ``mode=`` argument always wins.\n\n"
+        "ANCHOR CONTRACT\n\n"
+        "  An anchor is the pair (session_id, around_message_id). The session_id MUST be "
+        "the raw owning session of around_message_id — guided rejects anchors where the "
+        "message_id does not exist in the named session. Fast results return both "
+        "session_id (raw owning) and parent_session_id (when different, for display "
+        "context only). Pair session_id with match_message_id from the same fast hit; do "
+        "not substitute parent_session_id.\n\n"
+        "FTS5 SYNTAX\n\n"
+        "  FTS5 defaults to AND across terms — multi-word queries require all terms to "
+        "match. Use OR explicitly for broader recall (``alpha OR beta OR gamma``), quoted "
+        "phrases for exact match (``\"docker networking\"``), boolean (``python NOT java``), "
+        "or prefix wildcards (``deploy*``).\n\n"
+        "WHEN TO USE\n\n"
+        "  Before reaching for ``gh``, web search, or filesystem inspection on questions "
+        "about prior work — what was discussed, what was decided, where an artefact was "
+        "created. The session DB carries what was said when; external tools show current "
+        "world state."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "query": {
                 "type": "string",
-                "description": "Search query — keywords, phrases, or boolean expressions to find in past sessions. Omit this parameter entirely to browse recent sessions instead (returns titles, previews, timestamps with no LLM cost).",
+                "description": "Search query (modes 'fast' and 'summary'). Keywords, phrases, or boolean expressions to find in past sessions. Omit this parameter entirely to browse recent sessions instead. Ignored when mode='guided'.",
             },
             "role_filter": {
                 "type": "string",
-                "description": "Optional: only search messages from specific roles (comma-separated). E.g. 'user,assistant' to skip tool outputs.",
+                "description": "Optional: only search messages from specific roles (comma-separated). Defaults to 'user,assistant' for fast/summary modes — tool messages are usually noisy (large outputs, serialised tool calls). Pass 'user,assistant,tool' to include tool output (debugging tool behaviour) or 'tool' to search tool output only. Ignored when mode='guided'.",
             },
             "limit": {
                 "type": "integer",
-                "description": "Max sessions to summarize (default: 3, max: 5).",
+                "description": "Max sessions to return (default: 3, max: 10). Bump higher (5–10) when the user wants to be in the retrieval loop and pick the right anchor for a guided drill-down. Ignored when mode='guided' (which returns one anchored window per anchor).",
                 "default": 3,
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["fast", "summary", "guided"],
+                "description": (
+                    "fast — FTS5 snippets, no LLM. Default. "
+                    "guided — requires anchors from a prior fast call; returns raw message window per anchor. "
+                    "summary — LLM synthesis across matched sessions; opt-in, costs per aux-model call."
+                ),
+                "default": "fast",
+            },
+            "anchors": {
+                "type": "array",
+                "description": "Required for mode='guided'. List of {session_id, around_message_id} dicts to drill into. Copy session_id and match_message_id verbatim from prior fast-mode results — they pair as a single self-consistent handle. Do NOT substitute parent_session_id (shown for display context only; pairs incorrectly with match_message_id). One anchor is fine when the topic lives in a single session; for multi-session catch-up (topic touched across several recent sessions), pass the top 2–3 fast hits as separate anchors in ONE call — each gets its own window + bookends in the response's 'windows' array.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "string"},
+                        "around_message_id": {"type": "integer"},
+                    },
+                    "required": ["session_id", "around_message_id"],
+                },
+            },
+            "window": {
+                "type": "integer",
+                "description": "Mode='guided' only. Number of messages to return on each side of each anchor (the anchor itself is always included). Shared across all anchors in a multi-anchor call. Clamped to [1, 20]. Default 5.",
+                "default": 5,
+            },
+            "sort": {
+                "type": "string",
+                "enum": ["newest", "oldest"],
+                "description": "Mode='fast' only. Temporal bias on top of FTS5 ranking. Omit to keep relevance-only ordering (the default, suitable for exploratory recall — 'what do we know about X'). Set 'newest' for recency-shaped questions ('where did we leave X', 'latest status of Y') so recent matches surface first with rank as the tiebreaker. Set 'oldest' for origin-shaped questions ('how did X start', 'first time we discussed Y') so the earliest matches surface first. Silently ignored in summary / guided / recent modes — for temporal narrative across sessions, drive fast with sort, then drill the right anchors with guided.",
             },
         },
         "required": [],
@@ -605,6 +1266,12 @@ registry.register(
         query=args.get("query") or "",
         role_filter=args.get("role_filter"),
         limit=args.get("limit", 3),
+        mode=args.get("mode"),
+        session_id=args.get("session_id"),
+        around_message_id=args.get("around_message_id"),
+        window=args.get("window", 5),
+        anchors=args.get("anchors"),
+        sort=args.get("sort"),
         db=kw.get("db"),
         current_session_id=kw.get("current_session_id")),
     check_fn=check_session_search_requirements,
