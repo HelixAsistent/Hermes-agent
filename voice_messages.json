@@ -1,0 +1,24 @@
+{
+  "generated_at": "2026-05-07T12:10:28.948609+00:00",
+  "total_messages": 3,
+  "messages": [
+    {
+      "title": "Major Earthquake Strikes Pacific Region",
+      "text": "URGENT BREAKING NEWS: Major Earthquake Strikes Pacific Region. A magnitude 7.8 earthquake has struck the Pacific region, causing significant damage and prompting tsunami warnings for coastal areas.",
+      "urgency": "CRITICAL",
+      "timestamp": "2026-05-01T05:45:00Z"
+    },
+    {
+      "title": "Stock Markets Experience Historic Drop",
+      "text": "URGENT BREAKING NEWS: Stock Markets Experience Historic Drop. Global stock markets are experiencing significant losses amid economic uncertainty, with major indices down over 5%.",
+      "urgency": "HIGH",
+      "timestamp": "2026-05-01T05:30:00Z"
+    },
+    {
+      "title": "New Technology Breakthrough Announced",
+      "text": "URGENT BREAKING NEWS: New Technology Breakthrough Announced. Scientists have announced a breakthrough in renewable energy technology that could revolutionize the industry.",
+      "urgency": "HIGH",
+      "timestamp": "2026-05-07T12:10:28.948593+00:00"
+    }
+  ]
+}
