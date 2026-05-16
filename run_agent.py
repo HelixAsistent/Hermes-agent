@@ -157,6 +157,7 @@ from agent.model_metadata import (
     save_context_length, is_local_endpoint,
     query_ollama_num_ctx,
 )
+from agent.context_engine import ContextCompressionCandidate, ContextEngine
 from agent.context_compressor import ContextCompressor
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
@@ -1121,6 +1122,9 @@ class AIAgent:
     _TOOL_CALL_ARGUMENTS_CORRUPTION_MARKER = (
         "[hermes-agent: tool call arguments were corrupted in this session and "
         "have been dropped to keep the conversation alive. See issue #15236.]"
+    )
+    _PRIOR_USER_TAIL_SEPARATOR_MESSAGE = (
+        "--- END OF PRIOR CONTEXT — respond to the message below, not the context above ---"
     )
 
     @property
@@ -2367,6 +2371,11 @@ class AIAgent:
                 api_mode=self.api_mode,
             )
         self.compression_enabled = compression_enabled
+        self._async_context_lock = threading.Lock()
+        self._async_context_thread: threading.Thread | None = None
+        self._async_context_inflight_digest: str | None = None
+        self._pending_async_context_candidate: ContextCompressionCandidate | None = None
+        self._async_context_generation = 0
 
         # Reject models whose context window is below the minimum required
         # for reliable tool-calling workflows (64K tokens).
@@ -2605,6 +2614,7 @@ class AIAgent:
         # Context engine reset (works for both built-in compressor and plugins)
         if hasattr(self, "context_compressor") and self.context_compressor:
             self.context_compressor.on_session_reset()
+        self._clear_async_context_candidate()
 
     def _ensure_lmstudio_runtime_loaded(self, config_context_length: Optional[int] = None) -> None:
         """
@@ -10653,6 +10663,380 @@ class AIAgent:
         """
         return self.api_mode != "codex_responses"
 
+    def _get_async_context_lock(self) -> threading.Lock:
+        lock = getattr(self, "_async_context_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._async_context_lock = lock
+        return lock
+
+    @staticmethod
+    def _context_messages_digest(messages: list) -> str:
+        payload = json.dumps(
+            messages,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _clear_async_context_candidate(self) -> None:
+        lock = self._get_async_context_lock()
+        with lock:
+            self._pending_async_context_candidate = None
+            self._async_context_inflight_digest = None
+            self._async_context_generation = getattr(self, "_async_context_generation", 0) + 1
+            thread = getattr(self, "_async_context_thread", None)
+            if thread is not None and not thread.is_alive():
+                self._async_context_thread = None
+
+    def _coerce_async_context_candidate(
+        self,
+        result: Any,
+        *,
+        snapshot: list,
+    ) -> ContextCompressionCandidate | None:
+        if result is None:
+            return None
+        if isinstance(result, ContextCompressionCandidate):
+            candidate = result
+        elif isinstance(result, list):
+            candidate = ContextCompressionCandidate(messages=result)
+        else:
+            return None
+        if not isinstance(candidate.messages, list):
+            return None
+        base_message_count = len(snapshot)
+        if candidate.base_message_count <= 0:
+            candidate.base_message_count = base_message_count
+        if candidate.base_message_count > base_message_count:
+            return None
+        if not candidate.base_digest:
+            candidate.base_digest = self._context_messages_digest(
+                snapshot[:candidate.base_message_count]
+            )
+        return candidate
+
+    def _notify_async_context_discarded(
+        self,
+        candidate: ContextCompressionCandidate,
+        reason: str,
+    ) -> None:
+        try:
+            self.context_compressor.on_async_compression_discarded(
+                candidate,
+                reason=reason,
+                session_id=self.session_id or "",
+            )
+        except Exception as exc:
+            logger.debug("context engine async discard hook failed: %s", exc)
+
+    def _maybe_start_async_context_compression(
+        self,
+        messages: list,
+        *,
+        approx_tokens: int = None,
+        focus_topic: str = None,
+    ) -> bool:
+        """Ask the active context engine to prepare a background candidate.
+
+        The host owns snapshotting and commit.  The engine only computes a
+        candidate on a copied message list; the live transcript is never mutated
+        from the background thread.
+        """
+        if not getattr(self, "compression_enabled", False):
+            return False
+        engine = getattr(self, "context_compressor", None)
+        if engine is None:
+            return False
+        should_prepare = getattr(engine, "should_prepare_async_compression", None)
+        prepare = getattr(engine, "prepare_async_compression", None)
+        if not callable(should_prepare) or not callable(prepare):
+            return False
+        if (
+            getattr(type(engine), "should_prepare_async_compression", None)
+            is ContextEngine.should_prepare_async_compression
+        ):
+            return False
+
+        lock = self._get_async_context_lock()
+        with lock:
+            thread = getattr(self, "_async_context_thread", None)
+            if thread is not None and thread.is_alive():
+                return False
+            if getattr(self, "_pending_async_context_candidate", None) is not None:
+                return False
+            generation = getattr(self, "_async_context_generation", 0)
+
+        if approx_tokens is None:
+            try:
+                approx_tokens = estimate_request_tokens_rough(
+                    messages,
+                    system_prompt=getattr(self, "_cached_system_prompt", "") or "",
+                    tools=self.tools or None,
+                )
+            except Exception as exc:
+                logger.debug("context engine async token estimate failed: %s", exc)
+                return False
+
+        try:
+            try:
+                should = bool(should_prepare(prompt_tokens=approx_tokens, messages=messages))
+            except TypeError:
+                should = bool(should_prepare(approx_tokens))
+        except Exception as exc:
+            logger.debug("context engine async prepare check failed: %s", exc)
+            return False
+        if not should:
+            return False
+
+        snapshot = copy.deepcopy(messages)
+        base_digest = self._context_messages_digest(snapshot)
+        base_message_count = len(snapshot)
+
+        def _run_prepare() -> None:
+            candidate = None
+            try:
+                try:
+                    result = prepare(
+                        snapshot,
+                        current_tokens=approx_tokens,
+                        focus_topic=focus_topic,
+                    )
+                except TypeError:
+                    result = prepare(snapshot, current_tokens=approx_tokens)
+                candidate = self._coerce_async_context_candidate(
+                    result,
+                    snapshot=snapshot,
+                )
+            except Exception as exc:
+                logger.debug("context engine async compression preparation failed: %s", exc)
+            finally:
+                lock = self._get_async_context_lock()
+                with lock:
+                    if getattr(self, "_async_context_generation", 0) != generation:
+                        return
+                    self._async_context_inflight_digest = None
+                    thread = getattr(self, "_async_context_thread", None)
+                    if thread is not None and threading.current_thread() is thread:
+                        self._async_context_thread = None
+                    if candidate is not None:
+                        self._pending_async_context_candidate = candidate
+
+        thread = threading.Thread(
+            target=_run_prepare,
+            daemon=True,
+            name="context-compression-prepare",
+        )
+        with lock:
+            current_thread = getattr(self, "_async_context_thread", None)
+            if getattr(self, "_async_context_generation", 0) != generation:
+                return False
+            if current_thread is not None and current_thread.is_alive():
+                return False
+            if getattr(self, "_pending_async_context_candidate", None) is not None:
+                return False
+            self._async_context_thread = thread
+            self._async_context_inflight_digest = base_digest
+        thread.start()
+        logger.debug(
+            "context async compression preparation started: session=%s messages=%d tokens=~%s",
+            self.session_id or "none",
+            base_message_count,
+            f"{approx_tokens:,}" if approx_tokens else "unknown",
+        )
+        return True
+
+    def _maybe_apply_async_context_candidate(
+        self,
+        messages: list,
+        system_message: str,
+        *,
+        approx_tokens: int = None,
+        task_id: str = "default",
+    ) -> tuple[list, str | None, bool]:
+        """Apply a prepared candidate if its snapshot still matches ``messages``."""
+        lock = self._get_async_context_lock()
+        with lock:
+            candidate = getattr(self, "_pending_async_context_candidate", None)
+            if candidate is None:
+                return messages, None, False
+            self._pending_async_context_candidate = None
+
+        base_count = candidate.base_message_count
+        if base_count <= 0 or base_count > len(messages):
+            self._notify_async_context_discarded(candidate, "stale_message_count")
+            return messages, None, False
+
+        current_digest = self._context_messages_digest(messages[:base_count])
+        if current_digest != candidate.base_digest:
+            self._notify_async_context_discarded(candidate, "stale_digest")
+            return messages, None, False
+
+        if candidate.messages == messages[:base_count]:
+            self._notify_async_context_discarded(candidate, "no_op")
+            return messages, None, False
+
+        rewritten = list(candidate.messages) + list(messages[base_count:])
+        new_messages, new_system_prompt = self._finalize_context_rewrite(
+            original_messages=messages,
+            rewritten_messages=rewritten,
+            system_message=system_message,
+            approx_tokens=approx_tokens,
+            task_id=task_id,
+            source_label="async context compression",
+            notify_memory_pre_compress=True,
+        )
+        try:
+            self.context_compressor.on_async_compression_applied(
+                candidate,
+                session_id=self.session_id or "",
+                new_message_count=len(new_messages),
+            )
+        except Exception as exc:
+            logger.debug("context engine async apply hook failed: %s", exc)
+        return new_messages, new_system_prompt, True
+
+    def _finalize_context_rewrite(
+        self,
+        *,
+        original_messages: list,
+        rewritten_messages: list,
+        system_message: str,
+        approx_tokens: int = None,
+        task_id: str = "default",
+        source_label: str = "context compression",
+        notify_memory_pre_compress: bool = False,
+    ) -> tuple[list, str]:
+        _pre_msg_count = len(original_messages)
+        compressed = list(rewritten_messages)
+
+        if notify_memory_pre_compress and self._memory_manager:
+            try:
+                self._memory_manager.on_pre_compress(original_messages)
+            except Exception:
+                pass
+
+        todo_snapshot = self._todo_store.format_for_injection()
+        if todo_snapshot:
+            compressed.append({"role": "user", "content": todo_snapshot})
+
+        self._invalidate_system_prompt()
+        new_system_prompt = self._build_system_prompt(system_message)
+        self._cached_system_prompt = new_system_prompt
+
+        old_session_id = None
+        if self._session_db:
+            try:
+                # Propagate title to the new session with auto-numbering
+                old_title = self._session_db.get_session_title(self.session_id)
+                # Trigger memory extraction on the old session before it rotates.
+                self.commit_memory_session(original_messages)
+                self._session_db.end_session(self.session_id, "compression")
+                old_session_id = self.session_id
+                self.session_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                os.environ["HERMES_SESSION_ID"] = self.session_id
+                try:
+                    from gateway.session_context import _SESSION_ID
+                    _SESSION_ID.set(self.session_id)
+                except Exception:
+                    pass
+                # Update session_log_file to point to the new session's JSON file
+                self.session_log_file = self.logs_dir / f"session_{self.session_id}.json"
+                self._session_db_created = False
+                self._session_db.create_session(
+                    session_id=self.session_id,
+                    source=self.platform or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+                    model=self.model,
+                    model_config=self._session_init_model_config,
+                    parent_session_id=old_session_id,
+                )
+                self._session_db_created = True
+                # Auto-number the title for the continuation session
+                if old_title:
+                    try:
+                        new_title = self._session_db.get_next_title_in_lineage(old_title)
+                        self._session_db.set_session_title(self.session_id, new_title)
+                    except (ValueError, Exception) as e:
+                        logger.debug("Could not propagate title on compression: %s", e)
+                self._session_db.update_system_prompt(self.session_id, new_system_prompt)
+                # Reset flush cursor — new session starts with no messages written
+                self._last_flushed_db_idx = 0
+            except Exception as e:
+                logger.warning("Session DB compression split failed — new session will NOT be indexed: %s", e)
+
+        # Notify the context engine that the session_id rotated because of
+        # compression (not a fresh /new). Plugin engines (e.g. hermes-lcm) use
+        # boundary_reason="compression" to preserve DAG lineage across the
+        # rollover instead of re-initializing fresh per-session state.
+        # See hermes-lcm#68. Built-in ContextCompressor ignores kwargs.
+        try:
+            if old_session_id and hasattr(self.context_compressor, "on_session_start"):
+                self.context_compressor.on_session_start(
+                    self.session_id or "",
+                    boundary_reason="compression",
+                    old_session_id=old_session_id,
+                )
+        except Exception as _ce_err:
+            logger.debug("context engine on_session_start (compression): %s", _ce_err)
+
+        # Notify memory providers of the compression-driven session_id rotation
+        # so provider-cached per-session state (Hindsight's _document_id,
+        # accumulated turn buffers, counters) refreshes. reset=False because
+        # the logical conversation continues; only the id and DB row rolled
+        # over. See #6672.
+        try:
+            if old_session_id and self._memory_manager:
+                self._memory_manager.on_session_switch(
+                    self.session_id or "",
+                    parent_session_id=old_session_id,
+                    reset=False,
+                    reason="compression",
+                )
+        except Exception as _me_err:
+            logger.debug("memory manager on_session_switch (compression): %s", _me_err)
+
+        # Warn on repeated compressions (quality degrades with each pass)
+        _cc = self.context_compressor.compression_count
+        if _cc >= 2:
+            self._vprint(
+                f"{self.log_prefix}⚠️  Session compressed {_cc} times — "
+                f"accuracy may degrade. Consider /new to start fresh.",
+                force=True,
+            )
+
+        # Update token estimate after compaction so pressure calculations
+        # use the post-compression count, not the stale pre-compression one.
+        # Use estimate_request_tokens_rough() so tool schemas are included —
+        # with 50+ tools enabled, schemas alone can add 20-30K tokens, and
+        # omitting them delays the next compression cycle far past the
+        # configured threshold (issue #14695).
+        _compressed_est = estimate_request_tokens_rough(
+            compressed,
+            system_prompt=new_system_prompt or "",
+            tools=self.tools or None,
+        )
+        self.context_compressor.last_prompt_tokens = _compressed_est
+        self.context_compressor.last_completion_tokens = 0
+
+        # Clear the file-read dedup cache.  After compression the original
+        # read content is summarised away — if the model re-reads the same
+        # file it needs the full content, not a "file unchanged" stub.
+        try:
+            from tools.file_tools import reset_file_dedup
+            reset_file_dedup(task_id)
+        except Exception:
+            pass
+
+        logger.info(
+            "%s done: session=%s messages=%d->%d tokens=~%s",
+            source_label,
+            self.session_id or "none", _pre_msg_count, len(compressed),
+            f"{_compressed_est:,}",
+        )
+        return compressed, new_system_prompt
+
     def _compress_context(self, messages: list, system_message: str, *, approx_tokens: int = None, task_id: str = "default", focus_topic: str = None) -> tuple:
         """Compress conversation context and split the session in SQLite.
 
@@ -10715,124 +11099,14 @@ class AIAgent:
                         "check auxiliary.compression.model in config.yaml."
                     )
 
-        todo_snapshot = self._todo_store.format_for_injection()
-        if todo_snapshot:
-            compressed.append({"role": "user", "content": todo_snapshot})
-
-        self._invalidate_system_prompt()
-        new_system_prompt = self._build_system_prompt(system_message)
-        self._cached_system_prompt = new_system_prompt
-
-        if self._session_db:
-            try:
-                # Propagate title to the new session with auto-numbering
-                old_title = self._session_db.get_session_title(self.session_id)
-                # Trigger memory extraction on the old session before it rotates.
-                self.commit_memory_session(messages)
-                self._session_db.end_session(self.session_id, "compression")
-                old_session_id = self.session_id
-                self.session_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-                os.environ["HERMES_SESSION_ID"] = self.session_id
-                try:
-                    from gateway.session_context import _SESSION_ID
-                    _SESSION_ID.set(self.session_id)
-                except Exception:
-                    pass
-                # Update session_log_file to point to the new session's JSON file
-                self.session_log_file = self.logs_dir / f"session_{self.session_id}.json"
-                self._session_db_created = False
-                self._session_db.create_session(
-                    session_id=self.session_id,
-                    source=self.platform or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
-                    model=self.model,
-                    model_config=self._session_init_model_config,
-                    parent_session_id=old_session_id,
-                )
-                self._session_db_created = True
-                # Auto-number the title for the continuation session
-                if old_title:
-                    try:
-                        new_title = self._session_db.get_next_title_in_lineage(old_title)
-                        self._session_db.set_session_title(self.session_id, new_title)
-                    except (ValueError, Exception) as e:
-                        logger.debug("Could not propagate title on compression: %s", e)
-                self._session_db.update_system_prompt(self.session_id, new_system_prompt)
-                # Reset flush cursor — new session starts with no messages written
-                self._last_flushed_db_idx = 0
-            except Exception as e:
-                logger.warning("Session DB compression split failed — new session will NOT be indexed: %s", e)
-
-        # Notify the context engine that the session_id rotated because of
-        # compression (not a fresh /new). Plugin engines (e.g. hermes-lcm) use
-        # boundary_reason="compression" to preserve DAG lineage across the
-        # rollover instead of re-initializing fresh per-session state.
-        # See hermes-lcm#68. Built-in ContextCompressor ignores kwargs.
-        try:
-            _old_sid = locals().get("old_session_id")
-            if _old_sid and hasattr(self.context_compressor, "on_session_start"):
-                self.context_compressor.on_session_start(
-                    self.session_id or "",
-                    boundary_reason="compression",
-                    old_session_id=_old_sid,
-                )
-        except Exception as _ce_err:
-            logger.debug("context engine on_session_start (compression): %s", _ce_err)
-
-        # Notify memory providers of the compression-driven session_id rotation
-        # so provider-cached per-session state (Hindsight's _document_id,
-        # accumulated turn buffers, counters) refreshes. reset=False because
-        # the logical conversation continues; only the id and DB row rolled
-        # over. See #6672.
-        try:
-            _old_sid = locals().get("old_session_id")
-            if _old_sid and self._memory_manager:
-                self._memory_manager.on_session_switch(
-                    self.session_id or "",
-                    parent_session_id=_old_sid,
-                    reset=False,
-                    reason="compression",
-                )
-        except Exception as _me_err:
-            logger.debug("memory manager on_session_switch (compression): %s", _me_err)
-
-        # Warn on repeated compressions (quality degrades with each pass)
-        _cc = self.context_compressor.compression_count
-        if _cc >= 2:
-            self._vprint(
-                f"{self.log_prefix}⚠️  Session compressed {_cc} times — "
-                f"accuracy may degrade. Consider /new to start fresh.",
-                force=True,
-            )
-
-        # Update token estimate after compaction so pressure calculations
-        # use the post-compression count, not the stale pre-compression one.
-        # Use estimate_request_tokens_rough() so tool schemas are included —
-        # with 50+ tools enabled, schemas alone can add 20-30K tokens, and
-        # omitting them delays the next compression cycle far past the
-        # configured threshold (issue #14695).
-        _compressed_est = estimate_request_tokens_rough(
-            compressed,
-            system_prompt=new_system_prompt or "",
-            tools=self.tools or None,
+        return self._finalize_context_rewrite(
+            original_messages=messages,
+            rewritten_messages=compressed,
+            system_message=system_message,
+            approx_tokens=approx_tokens,
+            task_id=task_id,
+            source_label="context compression",
         )
-        self.context_compressor.last_prompt_tokens = _compressed_est
-        self.context_compressor.last_completion_tokens = 0
-
-        # Clear the file-read dedup cache.  After compression the original
-        # read content is summarised away — if the model re-reads the same
-        # file it needs the full content, not a "file unchanged" stub.
-        try:
-            from tools.file_tools import reset_file_dedup
-            reset_file_dedup(task_id)
-        except Exception:
-            pass
-
-        logger.info(
-            "context compression done: session=%s messages=%d->%d tokens=~%s",
-            self.session_id or "none", _pre_msg_count, len(compressed),
-            f"{_compressed_est:,}",
-        )
-        return compressed, new_system_prompt
 
     def _set_tool_guardrail_halt(self, decision: ToolGuardrailDecision) -> None:
         """Record the first guardrail decision that should stop this turn."""
@@ -12235,6 +12509,8 @@ class AIAgent:
         )
 
         # Initialize conversation (copy to avoid mutating the caller's list)
+        # Freeze plugin lifecycle state before compression clears history for persistence.
+        hook_is_first_turn = not bool(conversation_history)
         messages = list(conversation_history) if conversation_history else []
 
         # Hydrate todo store from conversation history (gateway creates a fresh
@@ -12264,6 +12540,20 @@ class AIAgent:
                     # whose session happened to land just past a multiple of N).
                     self._turns_since_memory = prior_user_turns % self._memory_nudge_interval
 
+        # Apply any background-prepared context rewrite before appending the
+        # current user message.  This keeps async compression a safe-point
+        # operation: background workers only prepare candidates; the foreground
+        # turn validates the transcript digest and commits the rewrite.
+        if messages:
+            messages, _async_system_prompt, _async_context_applied = (
+                self._maybe_apply_async_context_candidate(
+                    messages,
+                    system_message,
+                    task_id=effective_task_id,
+                )
+            )
+            if _async_context_applied:
+                conversation_history = None
 
         # Prefill messages (few-shot priming) are injected at API-call time only,
         # never stored in the messages list. This keeps them ephemeral: they won't
@@ -12302,6 +12592,16 @@ class AIAgent:
 
         # Add user message
         user_msg = {"role": "user", "content": user_message}
+        current_turn_user_msg = user_msg
+        if (
+            messages
+            and isinstance(messages[-1], dict)
+            and messages[-1].get("role") == "user"
+        ):
+            messages.append({
+                "role": "assistant",
+                "content": self._PRIOR_USER_TAIL_SEPARATOR_MESSAGE,
+            })
         messages.append(user_msg)
         current_turn_user_idx = len(messages) - 1
         self._persist_user_message_idx = current_turn_user_idx
@@ -12450,7 +12750,7 @@ class AIAgent:
                 session_id=self.session_id,
                 user_message=original_user_message,
                 conversation_history=list(messages),
-                is_first_turn=(not bool(conversation_history)),
+                is_first_turn=hook_is_first_turn,
                 model=self.model,
                 platform=getattr(self, "platform", None) or "",
                 sender_id=getattr(self, "_user_id", None) or "",
@@ -12676,6 +12976,11 @@ class AIAgent:
             # retrigger the empty-retry loop indefinitely.
             repaired_seq = self._repair_message_sequence(messages)
             if repaired_seq > 0:
+                for _idx, _msg in enumerate(messages):
+                    if _msg is current_turn_user_msg:
+                        current_turn_user_idx = _idx
+                        self._persist_user_message_idx = _idx
+                        break
                 request_logger.info(
                     "Repaired %s message-alternation violations before request (session=%s)",
                     repaired_seq,
@@ -16001,6 +16306,19 @@ class AIAgent:
                 )
             except Exception:
                 pass  # Background review is best-effort
+
+        # Background context compression preparation — engines that opt in can
+        # prepare a candidate from the completed turn without blocking the user.
+        # The candidate is validated and applied at the start of a later turn.
+        if final_response and not interrupted:
+            try:
+                _async_prompt_tokens = getattr(self.context_compressor, "last_prompt_tokens", 0) or None
+                self._maybe_start_async_context_compression(
+                    messages,
+                    approx_tokens=_async_prompt_tokens,
+                )
+            except Exception as _async_ctx_err:
+                logger.debug("async context compression scheduling failed: %s", _async_ctx_err)
 
         # Note: Memory provider on_session_end() + shutdown_all() are NOT
         # called here — run_conversation() is called once per user message in
