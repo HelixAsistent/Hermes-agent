@@ -11877,7 +11877,14 @@ class AIAgent:
 
     def _handle_max_iterations(self, messages: list, api_call_count: int) -> str:
         """Request a summary when max iterations are reached. Returns the final response text."""
-        print(f"⚠️  Reached maximum iterations ({self.max_iterations}). Requesting summary...")
+        warning = f"⚠️  Reached maximum iterations ({self.max_iterations}). Requesting summary..."
+        if self.quiet_mode:
+            # Quiet mode is used by automation wrappers (including Ouroboros) as
+            # a machine-readable stdout channel. Keep diagnostics out of stdout
+            # so the wrapper receives only the final assistant content.
+            logger.warning(warning)
+        else:
+            self._safe_print(warning)
 
         summary_request = (
             "You've reached the maximum number of tool-calling iterations allowed. "
