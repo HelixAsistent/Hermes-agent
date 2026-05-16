@@ -844,14 +844,28 @@ def _cleanup_gateway_service(name: str, profile_dir: Path) -> None:
                 print(f"✓ Service {svc_name} removed")
 
         elif _platform.system() == "Darwin":
-            plist_path = get_launchd_plist_path()
-            if plist_path.exists():
+            from hermes_cli.gateway import get_launchd_label, _launchd_domain
+
+            for is_system in (False, True):
+                plist_path = get_launchd_plist_path(system=is_system)
+                if not plist_path.exists():
+                    continue
+                label = get_launchd_label(system=is_system)
+                domain = _launchd_domain(system=is_system)
+                scope = "System LaunchDaemon" if is_system else "Launchd service"
+                if is_system and os.geteuid() != 0:  # windows-footgun: ok — Darwin-only LaunchDaemon cleanup path
+                    print(
+                        f"⚠ {scope} exists at {plist_path} but needs sudo to remove"
+                    )
+                    print(f"  Run: sudo launchctl bootout {domain}/{label}")
+                    print(f"  Then remove: sudo rm {plist_path}")
+                    continue
                 subprocess.run(
-                    ["launchctl", "unload", str(plist_path)],
+                    ["launchctl", "bootout", f"{domain}/{label}"],
                     capture_output=True, check=False, timeout=10,
                 )
                 plist_path.unlink(missing_ok=True)
-                print(f"✓ Launchd service removed")
+                print(f"✓ {scope} removed")
     except Exception as e:
         print(f"⚠ Service cleanup: {e}")
     finally:
