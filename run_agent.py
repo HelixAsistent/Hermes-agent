@@ -185,6 +185,7 @@ from agent.tool_result_classification import (
     FILE_MUTATING_TOOL_NAMES as _FILE_MUTATING_TOOLS,
     file_mutation_result_landed,
 )
+from agent.credential_pool import STATUS_EXHAUSTED
 from agent.trajectory import (
     convert_scratchpad_to_think, has_incomplete_scratchpad,
     save_trajectory as _save_trajectory_to_file,
@@ -7640,6 +7641,28 @@ class AIAgent:
             return False, has_retried_429
 
         if effective_reason == FailoverReason.rate_limit:
+            # If current credential is already marked exhausted, skip retry and
+            # rotate immediately. This prevents the "cancel-between-429s" trap
+            # where has_retried_429 (a local var) gets reset on each new prompt,
+            # causing the pool to retry the same exhausted credential forever.
+            current_entry = pool.current()
+            if current_entry and current_entry.last_status == STATUS_EXHAUSTED:
+                logger.info(
+                    "Credential already exhausted (last_status=%s) — rotating immediately instead of retrying",
+                    current_entry.last_status,
+                )
+                rotate_status = status_code if status_code is not None else 429
+                next_entry = pool.mark_exhausted_and_rotate(status_code=rotate_status, error_context=error_context)
+                if next_entry is not None:
+                    logger.info(
+                        "Credential %s (rate limit, pre-exhausted) — rotated to pool entry %s",
+                        rotate_status,
+                        getattr(next_entry, "id", "?"),
+                    )
+                    self._swap_credential(next_entry)
+                    return True, False
+                return False, True
+
             if not has_retried_429:
                 return False, True
             rotate_status = status_code if status_code is not None else 429
