@@ -16,10 +16,13 @@ browser tool needs agent-browser).
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+_IS_WINDOWS = platform.system() == "Windows"
 
 _DEP_CHECKS = {
     "node": lambda: shutil.which("node") is not None,
@@ -41,7 +44,11 @@ _DEP_DESCRIPTIONS = {
 
 
 def _has_system_browser() -> bool:
-    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+    if _IS_WINDOWS:
+        names = ("chrome", "msedge", "chromium")
+    else:
+        names = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome")
+    for name in names:
         if shutil.which(name):
             return True
     return False
@@ -49,26 +56,49 @@ def _has_system_browser() -> bool:
 
 def _has_hermes_agent_browser() -> bool:
     from hermes_constants import get_hermes_home
-    return (get_hermes_home() / "node_modules" / ".bin" / "agent-browser").is_file()
+    home = get_hermes_home()
+    bin_name = "agent-browser.cmd" if _IS_WINDOWS else "agent-browser"
+    # Canonical: npm -g --prefix ~/.hermes/node (ACP bootstrap + install.ps1)
+    # Windows npm global puts shims at prefix root; POSIX at prefix/bin/
+    if _IS_WINDOWS:
+        if (home / "node" / bin_name).is_file():
+            return True
+    else:
+        if (home / "node" / "bin" / bin_name).is_file():
+            return True
+    # Legacy: install.sh uses npm --prefix ~/.hermes → node_modules/.bin/
+    if (home / "node_modules" / ".bin" / bin_name).is_file():
+        return True
+    return False
 
 
 def _find_install_script(
     package_dir: Path | None = None,
     repo_root: Path | None = None,
-) -> Path | None:
-    """Locate install.sh — bundled in wheel or in git checkout."""
+) -> tuple[Path | None, str | None]:
+    """Locate the install script — bundled in wheel or in git checkout.
+
+    On Windows, prefers install.ps1; on POSIX, prefers install.sh.
+    Returns a (path, shell) tuple, or (None, None) if neither is found.
+    """
     if package_dir is None:
         package_dir = Path(__file__).parent
     if repo_root is None:
         repo_root = package_dir.parent
 
-    bundled = package_dir / "scripts" / "install.sh"
+    if _IS_WINDOWS:
+        script_name, shell = "install.ps1", "powershell"
+    else:
+        script_name, shell = "install.sh", "bash"
+
+    bundled = package_dir / "scripts" / script_name
     if bundled.is_file():
-        return bundled
-    repo = repo_root / "scripts" / "install.sh"
+        return bundled, shell
+    repo = repo_root / "scripts" / script_name
     if repo.is_file():
-        return repo
-    return None
+        return repo, shell
+
+    return None, None
 
 
 def ensure_dependency(dep: str, interactive: bool = True) -> bool:
@@ -77,11 +107,11 @@ def ensure_dependency(dep: str, interactive: bool = True) -> bool:
     if check and check():
         return True
 
-    script = _find_install_script()
+    script, shell = _find_install_script()
     if script is None:
         if interactive:
             desc = _DEP_DESCRIPTIONS.get(dep, dep)
-            print(f"  {desc} is not installed and install.sh was not found.")
+            print(f"  {desc} is not installed and no install script was found.")
             print(f"  Install {dep} manually and try again.")
         return False
 
@@ -94,8 +124,25 @@ def ensure_dependency(dep: str, interactive: bool = True) -> bool:
         if reply not in ("", "y", "yes"):
             return False
 
+    if shell == "powershell":
+        from hermes_constants import get_hermes_home
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps_bin:
+            if interactive:
+                print("  PowerShell not found. Install PowerShell or run install.ps1 manually.")
+            return False
+        cmd = [
+            ps_bin,
+            "-ExecutionPolicy", "Bypass",
+            "-File", str(script),
+            "-Ensure", dep,
+            "-HermesHome", str(get_hermes_home()),
+        ]
+    else:
+        cmd = ["bash", str(script), "--ensure", dep]
+
     result = subprocess.run(
-        ["bash", str(script), "--ensure", dep],
+        cmd,
         env={**os.environ, "IS_INTERACTIVE": "false"},
     )
     if result.returncode != 0:
@@ -103,4 +150,5 @@ def ensure_dependency(dep: str, interactive: bool = True) -> bool:
 
     if check:
         return check()
-    return True
+    # Unknown dep name — script ran but we have no way to verify success.
+    return False

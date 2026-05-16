@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # Hermes Agent Installer for Windows
 # ============================================================================
 # Installation script for Windows (PowerShell).
@@ -9,6 +9,9 @@
 #
 # Or download and run with options:
 #   .\install.ps1 -NoVenv -SkipSetup
+#   .\install.ps1 -Ensure node          # Install only Node.js
+#   .\install.ps1 -Ensure node,browser  # Install Node.js + browser
+#   .\install.ps1 -PostInstall          # Full bootstrap for pip users
 #
 # ============================================================================
 
@@ -17,7 +20,9 @@ param(
     [switch]$SkipSetup,
     [string]$Branch = "main",
     [string]$HermesHome = "$env:LOCALAPPDATA\hermes",
-    [string]$InstallDir = "$env:LOCALAPPDATA\hermes\hermes-agent"
+    [string]$InstallDir = "$env:LOCALAPPDATA\hermes\hermes-agent",
+    [string]$Ensure = "",
+    [switch]$PostInstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,6 +68,84 @@ function Write-Warn {
 function Write-Err {
     param([string]$Message)
     Write-Host "✗ $Message" -ForegroundColor Red
+}
+
+function Resolve-NpmCmd {
+    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+    if (-not $npmCmd) { return $null }
+    $npmExe = $npmCmd.Source
+    if ($npmExe -like "*.ps1") {
+        $npmCmdSibling = Join-Path (Split-Path $npmExe -Parent) "npm.cmd"
+        if (Test-Path $npmCmdSibling) { return $npmCmdSibling }
+    }
+    return $npmExe
+}
+
+function Resolve-NpxCmd {
+    param([string]$NpmExe)
+    if (-not $NpmExe) { return $null }
+    $npmDir = Split-Path $NpmExe -Parent
+    foreach ($cand in @("npx.cmd", "npx.exe", "npx")) {
+        $try = Join-Path $npmDir $cand
+        if (Test-Path $try) { return $try }
+    }
+    $npxCmd = Get-Command npx -ErrorAction SilentlyContinue
+    if ($npxCmd) { return $npxCmd.Source }
+    return $null
+}
+
+function Install-AgentBrowser {
+    param([string]$NpmExe, [string]$LogPrefix)
+
+    # Use npm install -g --prefix to match the canonical ACP bootstrap approach
+    # (acp_adapter/bootstrap/bootstrap_browser_tools.ps1).  Windows npm global
+    # installs drop shims at the prefix root (not prefix/bin/), and
+    # browser_tool.py::_browser_candidate_path_dirs() already searches
+    # $HERMES_HOME/node/bin (POSIX) and $HERMES_HOME/node (Windows).
+    $nodePrefix = "$HermesHome\node"
+    if (-not (Test-Path $nodePrefix)) {
+        New-Item -ItemType Directory -Force -Path $nodePrefix | Out-Null
+    }
+
+    Write-Info "Installing agent-browser (npm -g --prefix $nodePrefix)..."
+    $browserLog = "$env:TEMP\hermes-$LogPrefix-browser-$(Get-Random).log"
+    & $NpmExe install -g --prefix $nodePrefix --silent "agent-browser@^0.26.0" "@askjo/camofox-browser@^1.5.2" *> $browserLog
+    if ($LASTEXITCODE -eq 0) {
+        Write-Success "agent-browser installed"
+        Remove-Item -Force $browserLog -ErrorAction SilentlyContinue
+    } else {
+        Write-Warn "agent-browser npm install failed (exit $LASTEXITCODE) -- see $browserLog"
+    }
+
+    # Prepend to current-process PATH so agent-browser is discoverable
+    $env:PATH = "$nodePrefix;$env:PATH"
+
+    # Use agent-browser's own browser installer (v0.26+) instead of npx playwright.
+    # npx playwright install chromium fails with npm -g --prefix installs because
+    # there's no local package.json with playwright in the dependency tree.
+    # agent-browser install downloads Chrome directly into ~/.agent-browser/browsers/.
+    $abExe = Get-Command agent-browser -ErrorAction SilentlyContinue
+    if ($abExe) {
+        Write-Info "Installing browser engine (agent-browser install)..."
+        $pwLog = "$env:TEMP\hermes-$LogPrefix-browser-engine-$(Get-Random).log"
+        # Temporarily relax ErrorActionPreference: agent-browser writes download
+        # progress to stderr, which PS 5.1 wraps as ErrorRecord objects and throws
+        # on with $ErrorActionPreference = "Stop".  Same pattern as uv install above.
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & $abExe.Source install *> $pwLog
+        $abInstallExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEAP
+        if ($abInstallExit -eq 0) {
+            Write-Success "Browser engine installed"
+            Remove-Item -Force $pwLog -ErrorAction SilentlyContinue
+        } else {
+            Write-Warn "Browser engine install failed (exit $abInstallExit) -- see $pwLog"
+        }
+    } else {
+        Write-Warn "agent-browser not found on PATH after install -- skipping browser engine."
+        Write-Info "Run manually: agent-browser install"
+    }
 }
 
 # ============================================================================
@@ -142,7 +225,7 @@ function Test-Python {
         }
     } catch { }
     
-    # Python not found — use uv to install it (no admin needed!)
+    # Python not found -- use uv to install it (no admin needed!)
     Write-Info "Python $PythonVersion not found, installing via uv..."
     try {
         # Temporarily relax ErrorActionPreference: uv writes download progress
@@ -150,7 +233,7 @@ function Test-Python {
         # stderr.  With $ErrorActionPreference = "Stop" (set at the top of this
         # script) PowerShell wraps stderr lines from native commands as
         # ErrorRecord objects when captured via 2>&1, then throws a terminating
-        # exception on the first one — even though uv exits 0 and Python was
+        # exception on the first one -- even though uv exits 0 and Python was
         # installed successfully.  Verify success via `uv python find`
         # afterwards, which is the reliable signal regardless of exit-code
         # semantics or stderr noise.  This fix was previously landed as
@@ -170,7 +253,7 @@ function Test-Python {
             return $true
         }
 
-        # uv ran but Python still not findable — show what happened
+        # uv ran but Python still not findable -- show what happened
         if ($uvExitCode -ne 0) {
             Write-Warn "uv python install output:"
             Write-Host $uvOutput -ForegroundColor DarkGray
@@ -195,7 +278,7 @@ function Test-Python {
         } catch { }
     }
 
-    # Fallback: try system python — but skip the Microsoft Store stub.
+    # Fallback: try system python -- but skip the Microsoft Store stub.
     # On Windows, %LOCALAPPDATA%\Microsoft\WindowsApps\python.exe is a 0-byte
     # reparse-point stub that prints "Python was not found; run without
     # arguments to install from the Microsoft Store..." to stdout and exits
@@ -244,17 +327,17 @@ function Install-Git {
     Ensure Git (and Git Bash) are installed.  Git for Windows bundles bash.exe
     which Hermes uses to run shell commands.
 
-    Priority order (deliberately simple — no winget, no registry, no system
+    Priority order (deliberately simple -- no winget, no registry, no system
     package manager):
-      1. Existing ``git`` on PATH — use it as-is (the common fast path).
+      1. Existing ``git`` on PATH -- use it as-is (the common fast path).
       2. Download **PortableGit** from the official git-for-windows GitHub
          release (self-extracting 7z.exe) and unpack it to
-         ``%LOCALAPPDATA%\hermes\git`` — never touches system Git, never
+         ``%LOCALAPPDATA%\hermes\git`` -- never touches system Git, never
          requires admin, works even on locked-down machines and machines
          with a broken system Git install.
 
     **Why PortableGit, not MinGit:**  MinGit is the minimal-automation
-    distribution and ships ONLY ``git.exe`` — no bash, no POSIX utilities.
+    distribution and ships ONLY ``git.exe`` -- no bash, no POSIX utilities.
     Hermes needs ``bash.exe`` to run shell commands.  PortableGit is the
     full Git for Windows distribution without the installer UI; it ships
     ``git.exe`` + ``bash.exe`` + ``sh``, ``awk``, ``sed``, ``grep``, ``curl``,
@@ -280,9 +363,9 @@ function Install-Git {
     }
 
     # Download PortableGit into $HermesHome\git.  Always works as long as
-    # we can reach github.com — no admin, no winget, no reliance on the
+    # we can reach github.com -- no admin, no winget, no reliance on the
     # user's possibly-broken system Git install.
-    Write-Info "Git not found — downloading PortableGit to $HermesHome\git\ ..."
+    Write-Info "Git not found -- downloading PortableGit to $HermesHome\git\ ..."
     Write-Info "(no admin rights required; isolated from any system Git install)"
 
     try {
@@ -294,7 +377,7 @@ function Install-Git {
                 "64-bit"
             }
         } else {
-            # PortableGit does not ship a 32-bit build — fall back to MinGit 32-bit
+            # PortableGit does not ship a 32-bit build -- fall back to MinGit 32-bit
             # with a warning that bash-based features will be unavailable.
             "32-bit-mingit"
         }
@@ -303,7 +386,7 @@ function Install-Git {
         $release = Invoke-RestMethod -Uri $releaseApi -UseBasicParsing -Headers @{ "User-Agent" = "hermes-installer" }
 
         if ($arch -eq "32-bit-mingit") {
-            Write-Warn "32-bit Windows detected — PortableGit is 64-bit only.  Installing MinGit 32-bit as a last resort; bash-dependent Hermes features (terminal tool, agent-browser) will not work on this machine."
+            Write-Warn "32-bit Windows detected -- PortableGit is 64-bit only.  Installing MinGit 32-bit as a last resort; bash-dependent Hermes features (terminal tool, agent-browser) will not work on this machine."
             $assetPattern = "MinGit-*-32-bit.zip"
             $downloadIsZip = $true
         } elseif ($arch -eq "arm64") {
@@ -428,7 +511,7 @@ function Set-GitBashEnvVar {
 
     # Standard system install locations as a final fallback.  Note:
     # ProgramFiles(x86) can't be referenced via ${env:...} string interpolation
-    # because of the parens — use [Environment]::GetEnvironmentVariable().
+    # because of the parens -- use [Environment]::GetEnvironmentVariable().
     $candidates += "${env:ProgramFiles}\Git\bin\bash.exe"
     $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
     if ($pf86) { $candidates += "$pf86\Git\bin\bash.exe" }
@@ -443,7 +526,7 @@ function Set-GitBashEnvVar {
         }
     }
 
-    Write-Warn "Could not locate bash.exe — Hermes may not find Git Bash."
+    Write-Warn "Could not locate bash.exe -- Hermes may not find Git Bash."
     Write-Info "If needed, set HERMES_GIT_BASH_PATH manually to your bash.exe path."
 }
 
@@ -467,7 +550,7 @@ function Test-Node {
         return $true
     }
 
-    Write-Info "Node.js not found — installing Node.js $NodeVersion LTS..."
+    Write-Info "Node.js not found -- installing Node.js $NodeVersion LTS..."
 
     # Try winget first (cleanest on modern Windows)
     if (Get-Command winget -ErrorAction SilentlyContinue) {
@@ -657,7 +740,7 @@ function Install-Repository {
 
     if (Test-Path $InstallDir) {
         # Test-Path "$InstallDir\.git" returns True when .git is a file OR a
-        # directory OR a symlink OR a submodule-style gitfile — and also when
+        # directory OR a symlink OR a submodule-style gitfile -- and also when
         # it's a broken stub left over from a failed previous install (e.g.
         # a partial Remove-Item that couldn't delete a locked index.lock).
         # Validate the repo properly by asking git itself.  Two checks
@@ -704,7 +787,7 @@ function Install-Repository {
             # a partial uninstall used to lock the installer into the
             # "update" branch forever, emitting three ``fatal: not a git
             # repository`` errors and failing with "not in a git directory".
-            Write-Warn "Existing directory at $InstallDir is not a valid git repo — replacing it."
+            Write-Warn "Existing directory at $InstallDir is not a valid git repo -- replacing it."
             try {
                 Remove-Item -Recurse -Force $InstallDir -ErrorAction Stop
             } catch {
@@ -750,7 +833,7 @@ function Install-Repository {
         # Fallback: download ZIP archive (bypasses git file I/O issues entirely)
         if (-not $cloneSuccess) {
             if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue }
-            Write-Warn "Git clone failed — downloading ZIP archive instead..."
+            Write-Warn "Git clone failed -- downloading ZIP archive instead..."
             try {
                 $zipUrl = "https://github.com/NousResearch/hermes-agent/archive/refs/heads/$Branch.zip"
                 $zipPath = "$env:TEMP\hermes-agent-$Branch.zip"
@@ -841,14 +924,14 @@ function Install-Dependencies {
         $env:VIRTUAL_ENV = "$InstallDir\venv"
     }
 
-    # Hash-verified install (Tier 0) — when uv.lock is present, prefer
+    # Hash-verified install (Tier 0) -- when uv.lock is present, prefer
     # `uv sync --locked`. The lockfile records SHA256 hashes for every
     # transitive dependency, so a compromised transitive (different hash
     # than what we shipped) is REJECTED by the resolver. This is the
     # *only* path that protects against the "direct dep is fine, but the
     # dep's dep got worm-poisoned overnight" failure mode. The
     # `uv pip install` tiers below re-resolve transitives fresh from PyPI
-    # without any hash verification — they exist to keep installs working
+    # without any hash verification -- they exist to keep installs working
     # when the lockfile is stale, missing, or out-of-sync with the
     # current extras spec, NOT because they're equivalent in posture.
     if (Test-Path "uv.lock") {
@@ -863,7 +946,7 @@ function Install-Dependencies {
         #
         # UV_PROJECT_ENVIRONMENT pins the sync target to our venv\.
         # Without it, modern uv (>=0.5) ignores VIRTUAL_ENV for `sync`
-        # and creates a sibling .venv\ inside the repo — leaving venv\
+        # and creates a sibling .venv\ inside the repo -- leaving venv\
         # empty and producing the broken state where `hermes.exe` exists
         # in the wrong directory and imports fail with ModuleNotFoundError.
         # (Mirrors the same flag in scripts/install.sh::install_deps.)
@@ -872,7 +955,7 @@ function Install-Dependencies {
         if ($LASTEXITCODE -eq 0) {
             Write-Success "Main package installed (hash-verified via uv.lock)"
             $script:InstalledTier = "hash-verified (uv.lock)"
-            # Skip the rest of the tiered cascade — we already have a
+            # Skip the rest of the tiered cascade -- we already have a
             # complete, hash-verified install.
             $skipPipFallback = $true
         } else {
@@ -880,22 +963,22 @@ function Install-Dependencies {
             $skipPipFallback = $false
         }
     } else {
-        Write-Info "uv.lock not found — falling back to PyPI resolve (no hash verification)"
+        Write-Info "uv.lock not found -- falling back to PyPI resolve (no hash verification)"
         $skipPipFallback = $false
     }
 
     # Install main package.  Tiered fallback so a single flaky transitive
     # doesn't silently drop everything.  Each tier's stdout/stderr is
-    # preserved — no Out-Null swallowing — so the user can see what failed.
+    # preserved -- no Out-Null swallowing -- so the user can see what failed.
     #
-    # Tier 1: [all] — the curated extra in pyproject.toml.
+    # Tier 1: [all] -- the curated extra in pyproject.toml.
     # Tier 2: [all] minus the currently-broken extras list ($brokenExtras).
     #         Edit $brokenExtras below when something on PyPI breaks; this
     #         lets users keep the rest of [all] when one transitive is
     #         unavailable. The list of [all]'s contents is parsed from
-    #         pyproject.toml at runtime — there is NO hand-mirrored copy
+    #         pyproject.toml at runtime -- there is NO hand-mirrored copy
     #         to drift out of sync.
-    # Tier 3: bare `.` — last-resort so at least the core CLI launches.
+    # Tier 3: bare `.` -- last-resort so at least the core CLI launches.
 
     # Currently-broken extras. Edit this list when an upstream package
     # gets quarantined / yanked / breaks resolution. Empty means everything
@@ -973,7 +1056,7 @@ except Exception:
         if ($LASTEXITCODE -ne 0) {
             $sibling = "$InstallDir\.venv"
             $hint = if (Test-Path $sibling) {
-                "Detected sibling .venv\ at $sibling — uv synced there instead of venv\. Recover with: cd '$InstallDir'; Remove-Item -Recurse -Force venv; Move-Item .venv venv"
+                "Detected sibling .venv\ at $sibling -- uv synced there instead of venv\. Recover with: cd '$InstallDir'; Remove-Item -Recurse -Force venv; Move-Item .venv venv"
             } else {
                 "Recover with: cd '$InstallDir'; `$env:UV_PROJECT_ENVIRONMENT='$InstallDir\venv'; uv sync --extra all --locked"
             }
@@ -982,7 +1065,7 @@ except Exception:
         Write-Success "Baseline imports verified in venv"
     }
 
-    # Verify the dashboard deps specifically — they're the most common thing
+    # Verify the dashboard deps specifically -- they're the most common thing
     # users hit and lazy-import errors from `hermes dashboard` are confusing.
     # If tier 1 failed (the common case), [web] was still picked up by tiers
     # 2-3; only tier 4 leaves you without it.
@@ -994,7 +1077,7 @@ except Exception:
             if ($LASTEXITCODE -eq 0) { $webOk = $true }
         } catch { }
         if (-not $webOk) {
-            Write-Warn "fastapi/uvicorn not importable — `hermes dashboard` will not work."
+            Write-Warn "fastapi/uvicorn not importable -- `hermes dashboard` will not work."
             Write-Info "Attempting targeted install of [web] extra as last resort..."
             & $UvCmd pip install -e ".[web]"
             if ($LASTEXITCODE -eq 0) {
@@ -1099,7 +1182,7 @@ function Copy-ConfigTemplates {
     # flags the BOM as an invisible unicode character and refuses to
     # load the file.  PS7's ``-Encoding utf8NoBOM`` fixes that but we
     # don't control which PowerShell version the user has.  Go direct
-    # to .NET with an explicit UTF8Encoding($false) — BOM-free on every
+    # to .NET with an explicit UTF8Encoding($false) -- BOM-free on every
     # PowerShell version.
     $soulPath = "$HermesHome\SOUL.md"
     if (-not (Test-Path $soulPath)) {
@@ -1155,7 +1238,7 @@ function Install-NodeDeps {
     # Resolve npm explicitly to npm.cmd, NOT npm.ps1.  Node.js on Windows
     # ships BOTH npm.cmd (a batch shim) and npm.ps1 (a PowerShell shim).
     # Get-Command's default ordering picks whichever comes first in PATHEXT,
-    # and on many systems that's .ps1 — but .ps1 requires scripts to be
+    # and on many systems that's .ps1 -- but .ps1 requires scripts to be
     # enabled in PowerShell's execution policy, which most Windows users
     # don't have (the Restricted / RemoteSigned default blocks unsigned
     # .ps1 files).  .cmd has no such restriction and works on every box.
@@ -1163,22 +1246,20 @@ function Install-NodeDeps {
     # Strategy: look next to the npm shim we found and prefer npm.cmd if
     # it exists in the same directory.  Fall back to whatever Get-Command
     # returned if we can't find a .cmd sibling.
-    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
-    if (-not $npmCmd) {
-        Write-Warn "npm not found on PATH — skipping Node.js dependencies."
+    $npmExe = Resolve-NpmCmd
+    if (-not $npmExe) {
+        Write-Warn "npm not found on PATH -- skipping Node.js dependencies."
         Write-Info "Open a new PowerShell window and re-run 'hermes setup tools' later."
         return
     }
-    $npmExe = $npmCmd.Source
-    if ($npmExe -like "*.ps1") {
-        $npmCmdSibling = Join-Path (Split-Path $npmExe -Parent) "npm.cmd"
-        if (Test-Path $npmCmdSibling) {
-            Write-Info "Using npm.cmd (PowerShell execution policy blocks npm.ps1)"
-            $npmExe = $npmCmdSibling
-        } else {
-            Write-Warn "Only npm.ps1 available — install may fail if script execution is disabled."
-            Write-Info "  If it fails, either enable PS script execution or install Node via winget."
-        }
+    # Emit informational messages about which npm shim is in use.
+    $npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+    $npmRaw = if ($npmCmd) { $npmCmd.Source } else { $null }
+    if ($npmRaw -and $npmRaw -like "*.ps1" -and $npmExe -ne $npmRaw) {
+        Write-Info "Using npm.cmd (PowerShell execution policy blocks npm.ps1)"
+    } elseif ($npmRaw -and $npmRaw -like "*.ps1" -and $npmExe -eq $npmRaw) {
+        Write-Warn "Only npm.ps1 available -- install may fail if script execution is disabled."
+        Write-Info "  If it fails, either enable PS script execution or install Node via winget."
     }
 
     # Helper: run "npm install" in a given directory and surface the real
@@ -1203,7 +1284,7 @@ function Install-NodeDeps {
                 Remove-Item -Force $logPath -ErrorAction SilentlyContinue
                 return $true
             }
-            Write-Warn "$label npm install failed — exit code $code"
+            Write-Warn "$label npm install failed -- exit code $code"
             if (Test-Path $logPath) {
                 $errText = (Get-Content $logPath -Raw -ErrorAction SilentlyContinue)
                 if ($errText) {
@@ -1236,23 +1317,14 @@ function Install-NodeDeps {
         # returns False (no Chromium under %LOCALAPPDATA%\ms-playwright), and the
         # browser_* tools are silently filtered out of the agent's tool schema.
         # System Chrome at "C:\Program Files\Google\Chrome\..." is NOT used by
-        # agent-browser — it expects a Playwright-managed Chromium.
+        # agent-browser -- it expects a Playwright-managed Chromium.
         if ($browserNpmOk) {
             Write-Info "Installing browser engine (Playwright Chromium)..."
             # npx lives next to npm in the same bin dir.  Prefer .cmd to dodge
             # the same execution-policy gotcha that affects npm.ps1 (see above).
-            $npmDir = Split-Path $npmExe -Parent
-            $npxExe = $null
-            foreach ($cand in @("npx.cmd", "npx.exe", "npx")) {
-                $try = Join-Path $npmDir $cand
-                if (Test-Path $try) { $npxExe = $try; break }
-            }
+            $npxExe = Resolve-NpxCmd -NpmExe $npmExe
             if (-not $npxExe) {
-                $npxCmd = Get-Command npx -ErrorAction SilentlyContinue
-                if ($npxCmd) { $npxExe = $npxCmd.Source }
-            }
-            if (-not $npxExe) {
-                Write-Warn "npx not found — cannot install Playwright Chromium."
+                Write-Warn "npx not found -- cannot install Playwright Chromium."
                 Write-Info "Run manually later: cd `"$InstallDir`"; npx playwright install chromium"
             } else {
                 $pwLog = "$env:TEMP\hermes-playwright-install-$(Get-Random).log"
@@ -1264,7 +1336,7 @@ function Install-NodeDeps {
                         Write-Success "Playwright Chromium installed (browser tools ready)"
                         Remove-Item -Force $pwLog -ErrorAction SilentlyContinue
                     } else {
-                        Write-Warn "Playwright Chromium install failed — exit code $pwCode"
+                        Write-Warn "Playwright Chromium install failed -- exit code $pwCode"
                         Write-Warn "Browser tools will not work until Chromium is installed."
                         if (Test-Path $pwLog) {
                             $pwErr = Get-Content $pwLog -Raw -ErrorAction SilentlyContinue
@@ -1307,7 +1379,7 @@ function Install-PlatformSdks {
     #    which silently skips some messaging SDKs from [messaging].
     # 2. `uv` creates the venv without pip.  If a messaging SDK ends up
     #    missing, the user can't `pip install python-telegram-bot` to
-    #    recover — pip simply isn't in their venv.
+    #    recover -- pip simply isn't in their venv.
     #
     # Strategy: bootstrap pip via `python -m ensurepip` (idempotent), then
     # for each token set in .env, verify the matching SDK imports.  If not,
@@ -1387,7 +1459,7 @@ function Install-PlatformSdks {
             Write-Info "Bootstrapping pip into venv (uv doesn't ship pip)..."
             & $pythonExe -m ensurepip --upgrade 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) {
-                Write-Warn "ensurepip failed — can't auto-install missing SDKs."
+                Write-Warn "ensurepip failed -- can't auto-install missing SDKs."
                 Write-Info "Manual recovery: $UvCmd pip install `"$($missing[0].Spec)`""
                 return
             }
@@ -1548,6 +1620,87 @@ function Write-Completion {
 }
 
 # ============================================================================
+# Ensure / PostInstall modes (for pip-installed hermes bootstrap)
+# ============================================================================
+
+function Invoke-EnsureMode {
+    param([string]$Deps)
+
+    $depList = $Deps -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+
+    foreach ($dep in $depList) {
+        switch ($dep) {
+            "node" {
+                [void](Test-Node)
+            }
+            "browser" {
+                [void](Test-Node)
+                if ($script:HasNode) {
+                    $npmExe = Resolve-NpmCmd
+                    if (-not $npmExe) {
+                        Write-Warn "npm not found -- cannot install browser deps."
+                        break
+                    }
+
+                    Install-AgentBrowser -NpmExe $npmExe -LogPrefix "ensure"
+                }
+            }
+            "ripgrep" {
+                if (Get-Command rg -ErrorAction SilentlyContinue) {
+                    Write-Success "ripgrep already installed"
+                } else {
+                    # Install-SystemPackages detects both rg and ffmpeg via Get-Command;
+                    # it will only install whichever are missing, so calling it here is safe.
+                    Install-SystemPackages
+                }
+            }
+            "ffmpeg" {
+                if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
+                    Write-Success "ffmpeg already installed"
+                } else {
+                    # Install-SystemPackages detects both rg and ffmpeg via Get-Command;
+                    # it will only install whichever are missing, so calling it here is safe.
+                    Install-SystemPackages
+                }
+            }
+            default {
+                Write-Warn "Unknown dep '$dep' -- skipping. Known deps: node, browser, ripgrep, ffmpeg"
+            }
+        }
+    }
+}
+
+function Invoke-PostInstallMode {
+    Write-Banner
+
+    [void](Test-Node)
+    Install-SystemPackages
+
+    if ($script:HasNode) {
+        $npmExe = Resolve-NpmCmd
+        if ($npmExe) {
+            Install-AgentBrowser -NpmExe $npmExe -LogPrefix "postinstall"
+        } else {
+            Write-Warn "npm not found -- skipping Playwright Chromium install."
+        }
+    }
+
+    # Run hermes setup
+    $hermesCmd = Get-Command hermes -ErrorAction SilentlyContinue
+    if ($hermesCmd) {
+        Write-Info "Running hermes setup..."
+        try {
+            & $hermesCmd.Source setup
+        } catch {
+            Write-Warn "hermes setup failed: $_"
+        }
+    } else {
+        Write-Info "hermes not found on PATH."
+        Write-Info "Run setup manually: python -m hermes_cli.main setup"
+    }
+}
+
+# ============================================================================
 # Main
 # ============================================================================
 
@@ -1555,7 +1708,7 @@ function Main {
     Write-Banner
 
     # Windows refuses to delete a directory any shell is currently cd'd
-    # inside — and silently leaves orphan files behind, which then wedge
+    # inside -- and silently leaves orphan files behind, which then wedge
     # "is this a valid git repo" probes on re-install.  If the current
     # working dir is under $InstallDir, step out to the user's home
     # BEFORE doing anything else.  Harmless when the user ran the
@@ -1572,9 +1725,9 @@ function Main {
         }
     } catch {}
 
-    if (-not (Install-Uv)) { throw "uv installation failed — cannot continue" }
-    if (-not (Test-Python)) { throw "Python $PythonVersion not available — cannot continue" }
-    if (-not (Install-Git)) { throw "Git not available and auto-install failed — install from https://git-scm.com/download/win then re-run" }
+    if (-not (Install-Uv)) { throw "uv installation failed -- cannot continue" }
+    if (-not (Test-Python)) { throw "Python $PythonVersion not available -- cannot continue" }
+    if (-not (Install-Git)) { throw "Git not available and auto-install failed -- install from https://git-scm.com/download/win then re-run" }
     # Test-Node always returns $true (sets $script:HasNode on success, emits a
     # warning on failure and continues so non-browser installs still work).
     # Cast to [void] so the bare return value doesn't print "True" to the
@@ -1592,6 +1745,9 @@ function Main {
     Install-PlatformSdks
     Start-GatewayIfConfigured
 
+    # Stamp install method for detect_install_method()
+    try { "git" | Out-File -FilePath "$HermesHome\.install_method" -Encoding ascii -NoNewline } catch {}
+
     Write-Completion
 }
 
@@ -1599,7 +1755,13 @@ function Main {
 #   irm https://...install.ps1 | iex
 # (exit/throw inside iex kills the entire PowerShell session)
 try {
-    Main
+    if ($Ensure -ne "") {
+        Invoke-EnsureMode -Deps $Ensure
+    } elseif ($PostInstall) {
+        Invoke-PostInstallMode
+    } else {
+        Main
+    }
 } catch {
     Write-Host ""
     Write-Err "Installation failed: $_"
