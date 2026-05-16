@@ -1399,11 +1399,19 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                     if dl:
                         diags_by_task[tid] = dl
 
-        # Severity filter.
+        # Severity filter. argparse limits ``sev`` to one of
+        # ``SEVERITY_ORDER``; comparing by index implements the
+        # documented "at or above" semantics (a `--severity warning`
+        # request must also surface `error` and `critical`).
         sev = getattr(args, "severity", None)
         if sev:
+            severity_rank = {s: i for i, s in enumerate(kd.SEVERITY_ORDER)}
+            threshold = severity_rank[sev]
             for tid in list(diags_by_task.keys()):
-                kept = [d for d in diags_by_task[tid] if d.severity == sev]
+                kept = [
+                    d for d in diags_by_task[tid]
+                    if severity_rank.get(d.severity, -1) >= threshold
+                ]
                 if kept:
                     diags_by_task[tid] = kept
                 else:
