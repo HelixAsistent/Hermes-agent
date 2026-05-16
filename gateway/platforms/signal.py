@@ -931,7 +931,7 @@ class SignalAdapter(BasePlatformAdapter):
     # Sending
     # ------------------------------------------------------------------
 
-    async def send(
+    async def _send(
         self,
         chat_id: str,
         content: str,
