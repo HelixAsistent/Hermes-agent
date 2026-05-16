@@ -50,6 +50,8 @@ _HERMES_CORE_TOOLS = [
     "todo", "memory",
     # Session history search
     "session_search",
+    # Local wiki intelligence preflight for Aakash-style client/account questions
+    "wiki_ask", "wiki_refresh", "wiki_examples", "wiki_orphan_transcripts",
     # Clarifying questions
     "clarify",
     # Code execution + delegation
@@ -210,6 +212,16 @@ TOOLSETS = {
         "description": "Search and recall past conversations with summarization",
         "tools": ["session_search"],
         "includes": []
+    },
+
+    "wiki_intelligence": {
+        "description": (
+            "Local wiki intelligence tools: source-backed answers over Aakash's "
+            "Markdown wiki, structured account/contact index, hybrid retrieval, "
+            "refresh and example smoke tests."
+        ),
+        "tools": ["wiki_ask", "wiki_refresh", "wiki_examples", "wiki_orphan_transcripts"],
+        "includes": [],
     },
     
     "clarify": {
